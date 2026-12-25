@@ -1,5 +1,7 @@
 # SimTerm 后端
 
+[English Version](README.en.md)
+
 SimTerm 后端使用 FastAPI 和 SQLite，提供账号登录、会话恢复、访客访问及文件管理。Python 环境和依赖由 uv 管理。文件内容保存在磁盘，数据库保存文件目录和删除记录。
 
 ## 快速启动
