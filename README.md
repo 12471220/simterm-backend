@@ -1,69 +1,117 @@
 # SimTerm 后端
 
-FastAPI 为 SimTerm 提供普通登录、访客登录和健康检查。项目使用 uv 管理 Python 3.11、虚拟环境和依赖。
+SimTerm 后端使用 FastAPI 和 SQLite，提供账号登录、会话恢复、访客访问及文件管理。Python 环境和依赖由 uv 管理。文件内容保存在磁盘，数据库保存文件目录和删除记录。
 
-## 本地开发
+## 快速启动
 
-在 `simterm_backend` 目录执行以下命令。
+安装 uv 后，在 `simterm_backend/` 根目录执行以下命令。项目的 [.python-version](.python-version) 指定 Python 3.11。
 
 ```sh
 uv sync --locked
 uv run dev
 ```
 
-日常启动只需运行 `uv run dev`，默认启用热重载。可以追加 Uvicorn 参数，例如 `uv run dev --port 8001`。
+`uv run dev` 使用项目的 `.venv` 启动 Uvicorn，默认启用热重载。日常启动只需运行第二条命令。需要手动激活环境时，在 macOS 或 Linux 上运行 `source .venv/bin/activate`。
 
-服务默认监听 `http://127.0.0.1:8000`。可打开 [接口文档](http://127.0.0.1:8000/docs) 或 [健康检查](http://127.0.0.1:8000/api/health)。
+- 访问 [健康检查](http://127.0.0.1:8000/api/health)，正常响应为 `{"status":"ok"}`。
+- 打开 [FastAPI 接口文档](http://127.0.0.1:8000/docs) 查看请求和响应结构，也可直接测试多文件上传。
+- 保持后端运行，在同级前端目录 `simterm/` 执行 `pnpm install --frozen-lockfile` 和 `pnpm dev`。浏览器打开 Vite 输出的地址。
 
-`uv run` 自动使用项目的 `.venv`。需要手动激活时，在 macOS 或 Linux 上执行 `source .venv/bin/activate`。
+前端默认通过同源 `/api` 代理访问 `http://127.0.0.1:8000`。如果改用 `uv run dev --port 8001`，在前端 `.env.local` 中设置 `API_PROXY_TARGET=http://127.0.0.1:8001` 后重启 Vite。联调时保持 `VITE_USE_MOCK=false`。
 
-## 账号
+## 账号和权限
 
-访客可以直接登录。普通账号需要在后端目录中创建，密码由命令行交互读取。
+访客无需创建账号。要测试上传或删除，在后端目录按需创建本地账号。命令会交互式读取密码并要求再次确认。
 
 ```sh
 uv run python -m app.create_user alice
-uv run python -m app.create_user bob --role editor
+uv run python -m app.create_user bob --role uploader
+uv run python -m app.create_user carol --role admin
 ```
 
-本地数据库默认为项目根目录的 `simterm.sqlite3`，首次启动服务或创建账号时自动创建。每个账号保存用户名、Argon2id 密码哈希和一个 `role` 字段。默认角色为 `user`，可在创建账号时用 `--role` 指定。旧数据库会自动补齐该字段，已有账号的角色默认为 `user`。登录响应保留前端使用的 `roles` 数组，例如 `["editor"]`。
-
-可以通过环境变量 `SIMTERM_DB_PATH` 指定其他数据库文件，服务和建号命令应使用相同路径。
-
-密码哈希参数在 `app/users.py` 中显式指定。Argon2id 使用 64 MiB 内存、3 次迭代、并行度 4，每次生成 16 字节随机盐和 32 字节哈希值。升级依赖时可运行 `uv run pytest` 检查参数和旧账号兼容性。
-
-## 连接前端
-
-保持 `uv run dev` 运行，在同级的 `simterm` 目录执行 `pnpm dev`。使用浏览器打开 Vite 提供的地址。前端默认请求同源的 `/api`，Vite 在开发和预览时将请求转发到 `http://127.0.0.1:8000`。后端修改端口时，在前端的 `.env.local` 设置 `API_PROXY_TARGET` 并重启 Vite。
-
-部署时可让同源反向代理把 `/api` 路径转给 FastAPI。也可以通过前端的 `VITE_API_BASE_URL` 指定完整的同站 API 地址。直接连接时请保持前后端站点一致，例如本机都用 `127.0.0.1`，避免与 `localhost` 混用。
-
-- `SIMTERM_CORS_ORIGINS` 设置后端信任的浏览器来源，多个来源以逗号分隔。默认允许通过 HTTP 访问 `localhost` 或 `127.0.0.1` 的 5173 和 4173 端口。登录和登出也会检查请求的 Origin。替换前端地址或端口时一并更新此配置。
-- 生产环境请使用 HTTPS，设置 `SIMTERM_COOKIE_SECURE=true`，并将允许的来源限定为实际前端地址。后端直接收到 HTTPS 请求时也会启用 Secure。
-- `VITE_USE_MOCK=true` 使用静态 JSON 演示，不会创建或恢复后端会话。
-
-## 会话和登出
-
-普通登录成功后，浏览器保存有效期为 7 天的 HttpOnly Cookie。后端的 `sessions` 表记录会话标识的 SHA-256 摘要、用户名、创建时间和到期时间。刷新页面时，前端通过 `GET /api/me` 恢复身份并读取最新角色。有效期从登录时起算，访问不会延长它。需要跨重启保留登录时，请将 SQLite 文件保存在持久目录。
-
-在终端输入 `logout` 可以撤销当前会话、清除 Cookie 并返回登录提示。其他设备的会话仍然有效。Guest 只在当前页面内生效，刷新或登出后需要重新登录。
-
-## 接口
-
-| 方法 | 路径 | 请求体 | 成功响应示例 |
+| 身份 | 查看未删除文件 | 上传 | 删除 |
 | --- | --- | --- | --- |
-| GET | `/api/health` | 无 | `{"status":"ok"}` |
-| POST | `/api/login` | 包含 `username` 和 `password` 的 JSON 对象 | `{"id":"alice","roles":["user"]}` |
-| POST | `/api/login/guest` | `{}` | `{"id":"guest","roles":["guest"]}` |
-| GET | `/api/me` | 无 | `{"id":"alice","roles":["user"]}` |
-| POST | `/api/logout` | 无 | 204，无响应体 |
+| 访客、普通账号及其他角色 | 全部 | 无 | 无 |
+| `uploader` | 全部 | 允许 | 仅自己上传的文件 |
+| `admin` | 全部 | 允许 | 任意文件 |
 
-账号或密码错误、会话无效或过期返回 401。浏览器来源不被允许时，登录和登出返回 403。缺少必填字段返回 422。
+`guest` 是保留用户名。每个账号存储一个 `role`，默认值为 `user`。初始化时会给缺少该列的旧用户表补齐字段。登录响应以 `roles` 数组返回角色，如 `{"id":"bob","roles":["uploader"]}`。服务端处理受保护的请求时会重新读取数据库中的角色。
+
+## 环境配置
+
+默认配置可以直接运行。需要自定义时，将 [.env.example](.env.example) 复制为项目根目录的 `.env`，已有配置可直接编辑。进程环境变量优先，修改后重启服务。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `SIMTERM_DB_PATH` | 项目根目录的 `simterm.sqlite3` | 自定义相对路径从启动进程的工作目录计算。建号命令和服务应指向同一文件 |
+| `SIMTERM_UPLOAD_DIR` | `./uploads` | 支持绝对路径，相对路径从后端项目根目录计算 |
+| `SIMTERM_UPLOAD_MAX_FILES` | `20` | 每批允许的文件数量上限，正整数 |
+| `SIMTERM_UPLOAD_MAX_MIB` | `100` | 每批文件合计大小上限，单位为 MiB，正整数 |
+| `SIMTERM_CORS_ORIGINS` | HTTP 下的 `localhost` 和 `127.0.0.1`，端口 `5173` 和 `4173` | 逗号分隔的完整前端来源，包含协议和端口。禁止 `*` |
+| `SIMTERM_COOKIE_SECURE` | 未设置 | HTTPS 请求自动启用 Secure。设置为 `true` 可强制启用 |
+
+写请求带有 `Origin` 时，后端会核对来源。若前端换了端口，请将其加入 `SIMTERM_CORS_ORIGINS`。联调时尽量统一使用 `127.0.0.1` 或 `localhost`，避免浏览器将两者视为不同站点。
+
+部署时可通过同源反向代理转发 `/api`，也可在前端构建前设置完整的同站 `VITE_API_BASE_URL`。生产环境使用 HTTPS，将允许来源限定为实际前端地址。若代理终止 TLS 并通过 HTTP 转发给应用，设置 `SIMTERM_COOKIE_SECURE=true`。
+
+## 登录与会话
+
+账号密码由 [app/users.py](app/users.py) 使用显式设置的 Argon2id 参数处理。内存为 64 MiB，迭代 3 次，并行度 4，每次生成 16 字节随机盐和 32 字节哈希值。
+
+普通登录成功时，浏览器通过 `Set-Cookie` 保存 `session_id`，属性包括 `HttpOnly`、`SameSite=Lax` 和 `Path=/api`。`sessions` 表保存会话标识的 SHA-256 摘要、用户名、创建时间和到期时间。有效期从登录起计算 7 天，访问不会延长有效期。
+
+刷新页面时，前端调用 `GET /api/me` 恢复身份。`logout` 撤销当前会话并让浏览器删除 Cookie，其他设备的会话仍然有效。切换到 Guest 会撤销当前浏览器携带的普通会话。Guest 没有持久会话，刷新后需重新登录。
+
+## 文件与审计
+
+服务启动时自动初始化 `users`、`sessions` 和 `uploaded_files` 表。首次上传时创建文件目录。每份文件使用独立的随机存储键，同名文件可以并存。
+
+- `upload` 支持多选。所有文件使用相同的 `files` 表单字段上传，后端记录原文件名、大小、上传人和 Unix 秒级时间戳。
+- `ls` 按 ID 倒序列出未删除文件。**文件元数据允许匿名读取**，包括 ID、文件名、大小、上传人和上传时间。列表不返回磁盘路径、存储键或文件内容。
+- `rm "notes 1.txt"` 通过前端精确匹配文件名，遇到重名需用 `rm --id 17`。后端按 ID 校验权限并删除磁盘文件，在原记录写入 `deleted_by` 和 `deleted_at`。
+
+**删除后仅保留审计记录，无法从记录恢复文件内容。** 备份或迁移时应同时保存 SQLite 数据库和上传目录。修改 `SIMTERM_UPLOAD_DIR` 只改变应用读写的位置，已有文件需要随目录迁移。
+
+## HTTP 接口
+
+| 方法 | 路径 | 请求 | 成功响应 |
+| --- | --- | --- | --- |
+| GET | `/api/health` | 无 | 200，`{"status":"ok"}` |
+| POST | `/api/login` | JSON 包含 `username` 和 `password` | 200，身份对象并设置 Cookie |
+| POST | `/api/login/guest` | `{}` | 200，`{"id":"guest","roles":["guest"]}` |
+| GET | `/api/me` | 会话 Cookie | 200，当前身份对象 |
+| POST | `/api/logout` | 当前会话 Cookie | 204，无响应体 |
+| GET | `/api/files` | 无 | 200，文件元数据数组 |
+| POST | `/api/files` | 会话 Cookie 和 `multipart/form-data`，每个文件使用 `files` 字段 | 201，本批上传的文件元数据数组 |
+| DELETE | `/api/files/{file_id}` | 会话 Cookie 和文件 ID | 204，无响应体 |
+
+单个文件的元数据格式如下。
+
+```json
+{
+  "id": 17,
+  "name": "notes 1.txt",
+  "size": 3,
+  "uploaded_by": "bob",
+  "uploaded_at": 1735689600
+}
+```
+
+| 状态码 | 常见原因 |
+| --- | --- |
+| 400 | 文件数超限，或表单中包含普通文本字段 |
+| 401 | 账号或密码错误，或受保护的接口缺少有效会话 |
+| 403 | 浏览器来源不受信任、角色权限不足，或上传者尝试删除他人的文件 |
+| 404 | 删除的文件不存在或已经删除 |
+| 411 | 上传请求缺少有效的 `Content-Length` |
+| 413 | 上传批次超过大小上限 |
+| 415 | 上传请求未使用 `multipart/form-data` |
+| 422 | 缺少必填字段、文件名或文件 ID 无效 |
 
 ## 测试
 
 ```sh
-uv run pytest -q
+uv run --locked pytest -q
 ```
 
-测试使用独立的临时 SQLite 文件。
+测试使用临时 SQLite 数据库和上传目录。测试覆盖账号兼容性、会话、权限、上传失败清理和删除审计。项目结构与维护约定见 [AGENTS.md](AGENTS.md)。

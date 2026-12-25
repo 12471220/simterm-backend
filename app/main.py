@@ -1,13 +1,15 @@
 import os
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, SecretStr
+from starlette.concurrency import run_in_threadpool
 
-from . import sessions, users
+from . import files, sessions, users
 
 COOKIE_NAME = "session_id"
 COOKIE_PATH = "/api"
@@ -30,15 +32,25 @@ class Principal(BaseModel):
     roles: list[str]
 
 
+class UploadBatch(BaseModel):
+    files: list[UploadFile]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.max_upload_files = int(os.getenv("SIMTERM_UPLOAD_MAX_FILES", "20"))
+    app.state.max_upload_bytes = int(os.getenv("SIMTERM_UPLOAD_MAX_MIB", "100")) * 1024**2
+    if app.state.max_upload_files < 1 or app.state.max_upload_bytes < 1:
+        raise ValueError("SIMTERM_UPLOAD_MAX_FILES and SIMTERM_UPLOAD_MAX_MIB must be positive")
+
     users.initialize()
     sessions.initialize()
+    files.initialize()
     yield
 
 
 def check_origin(request: Request) -> None:
-    # Browser POSTs must come from the configured UI, including login and logout.
+    # Browser writes must come from the configured UI, including login and logout.
     origin = request.headers.get("origin")
     if origin is not None and origin not in ORIGINS:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Untrusted origin")
@@ -60,7 +72,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type"],
 )
 
@@ -120,3 +132,66 @@ def current_user(request: Request, response: Response) -> Principal:
 @app.post("/api/logout", status_code=204, dependencies=[Depends(check_origin)])
 def logout(request: Request, response: Response) -> None:
     end_session(request, response)
+
+
+def file_manager(principal: Principal = Depends(current_user)) -> Principal:
+    if not {"uploader", "admin"}.intersection(principal.roles):
+        raise HTTPException(403, "Upload or delete permission required")
+    return principal
+
+
+@app.get("/api/files")
+def list_files(response: Response) -> list[files.FileInfo]:
+    response.headers["Cache-Control"] = "no-store"
+    return files.list_files()
+
+
+@app.post(
+    "/api/files",
+    status_code=201,
+    dependencies=[Depends(check_origin)],
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {"multipart/form-data": {"schema": UploadBatch.model_json_schema()}},
+        }
+    },
+)
+async def upload_files(
+    request: Request, principal: Principal = Depends(file_manager)
+) -> list[files.FileInfo]:
+    # Authorize and bound the body before Starlette spools any multipart data.
+    limit = request.app.state.max_upload_bytes
+    max_files = request.app.state.max_upload_files
+    length = request.headers.get("content-length", "")
+    if not length.isdecimal():
+        raise HTTPException(411, "Content-Length required")
+    # Leave room for multipart headers, then check the exact payload size after parsing.
+    if int(length) > limit + 1024**2:
+        raise HTTPException(413, "Upload batch too large")
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "multipart/form-data":
+        raise HTTPException(415, "Expected multipart form data")
+
+    async with request.form(max_files=max_files, max_fields=0) as form:
+        # max_fields=0 rejects text fields, so only uploaded files can reach this point.
+        if set(form) != {"files"}:
+            raise HTTPException(422, "Expected one or more files in the files field")
+        batch = UploadBatch.model_validate({"files": form.getlist("files")})
+        if sum(item.size or 0 for item in batch.files) > limit:
+            raise HTTPException(413, "Upload batch too large")
+        try:
+            return await run_in_threadpool(files.store, batch.files, principal.id)
+        except OSError as exc:
+            raise HTTPException(500, "Could not store files") from exc
+
+
+@app.delete("/api/files/{file_id}", status_code=204, dependencies=[Depends(check_origin)])
+def remove_file(
+    file_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+    principal: Principal = Depends(file_manager),
+) -> None:
+    try:
+        files.remove(file_id, principal.id, admin="admin" in principal.roles)
+    except OSError as exc:
+        raise HTTPException(500, "Could not delete file from storage") from exc
