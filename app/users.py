@@ -1,15 +1,13 @@
-import os
 import sqlite3
-from contextlib import closing
-from pathlib import Path
 from secrets import token_urlsafe
 
 from argon2 import Type
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 
+from .database import connection
+
 DEFAULT_ROLE = "user"
-_DEFAULT_DB = Path(__file__).resolve().parents[1] / "simterm.sqlite3"
 
 # Keep hash generation stable across upgrades to pwdlib and argon2-cffi.
 _passwords = PasswordHash([
@@ -25,12 +23,8 @@ _passwords = PasswordHash([
 _dummy_hash = _passwords.hash(token_urlsafe())
 
 
-def _connect() -> sqlite3.Connection:
-    return sqlite3.connect(os.getenv("SIMTERM_DB_PATH", str(_DEFAULT_DB)))
-
-
 def initialize() -> None:
-    with closing(_connect()) as db, db:
+    with connection() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -56,7 +50,7 @@ def create_user(username: str, password: str, role: str = DEFAULT_ROLE) -> None:
         raise ValueError("Role cannot be empty.")
 
     password_hash = _passwords.hash(password)
-    with closing(_connect()) as db, db:
+    with connection() as db:
         try:
             db.execute(
                 "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
@@ -68,7 +62,7 @@ def create_user(username: str, password: str, role: str = DEFAULT_ROLE) -> None:
 
 def authenticate(username: str, password: str) -> str | None:
     """Return the stored role on success, or None for invalid credentials."""
-    with closing(_connect()) as db:
+    with connection() as db:
         row = db.execute(
             "SELECT password_hash, role FROM users WHERE username = ?", (username,)
         ).fetchone()

@@ -34,20 +34,19 @@ uv run python -m app.create_user bob --role editor
 
 ## 连接前端
 
-保持后端运行，在另一个终端进入同级的 `simterm` 目录，执行以下命令即可在本次运行中连接后端。
+保持 `uv run dev` 运行，在同级的 `simterm` 目录执行 `pnpm dev`。使用浏览器打开 Vite 提供的地址。前端默认请求同源的 `/api`，Vite 在开发和预览时将请求转发到 `http://127.0.0.1:8000`。后端修改端口时，在前端的 `.env.local` 设置 `API_PROXY_TARGET` 并重启 Vite。
 
-```sh
-VITE_USE_MOCK=false VITE_API_BASE_URL=http://127.0.0.1:8000/api pnpm dev
-```
+部署时可让同源反向代理把 `/api` 路径转给 FastAPI。也可以通过前端的 `VITE_API_BASE_URL` 指定完整的同站 API 地址。直接连接时请保持前后端站点一致，例如本机都用 `127.0.0.1`，避免与 `localhost` 混用。
 
-要保存到本机配置，可以在前端的 `.env.local` 中写入以下两行并重启 Vite。
+- `SIMTERM_CORS_ORIGINS` 设置后端信任的浏览器来源，多个来源以逗号分隔。默认允许通过 HTTP 访问 `localhost` 或 `127.0.0.1` 的 5173 和 4173 端口。登录和登出也会检查请求的 Origin。替换前端地址或端口时一并更新此配置。
+- 生产环境请使用 HTTPS，设置 `SIMTERM_COOKIE_SECURE=true`，并将允许的来源限定为实际前端地址。后端直接收到 HTTPS 请求时也会启用 Secure。
+- `VITE_USE_MOCK=true` 使用静态 JSON 演示，不会创建或恢复后端会话。
 
-```dotenv
-VITE_USE_MOCK=false
-VITE_API_BASE_URL=http://127.0.0.1:8000/api
-```
+## 会话和登出
 
-默认允许来自 `http://localhost:5173` 和 `http://127.0.0.1:5173` 的浏览器请求。前端使用其他地址时，可在启动后端前设置 `SIMTERM_CORS_ORIGINS`，多个来源以逗号分隔。
+普通登录成功后，浏览器保存有效期为 7 天的 HttpOnly Cookie。后端的 `sessions` 表记录会话标识的 SHA-256 摘要、用户名、创建时间和到期时间。刷新页面时，前端通过 `GET /api/me` 恢复身份并读取最新角色。有效期从登录时起算，访问不会延长它。需要跨重启保留登录时，请将 SQLite 文件保存在持久目录。
+
+在终端输入 `logout` 可以撤销当前会话、清除 Cookie 并返回登录提示。其他设备的会话仍然有效。Guest 只在当前页面内生效，刷新或登出后需要重新登录。
 
 ## 接口
 
@@ -56,8 +55,10 @@ VITE_API_BASE_URL=http://127.0.0.1:8000/api
 | GET | `/api/health` | 无 | `{"status":"ok"}` |
 | POST | `/api/login` | 包含 `username` 和 `password` 的 JSON 对象 | `{"id":"alice","roles":["user"]}` |
 | POST | `/api/login/guest` | `{}` | `{"id":"guest","roles":["guest"]}` |
+| GET | `/api/me` | 无 | `{"id":"alice","roles":["user"]}` |
+| POST | `/api/logout` | 无 | 204，无响应体 |
 
-账号或密码错误返回 401，缺少必填字段返回 422。登录只返回当前终端需要的用户身份和角色，尚未实现服务端会话或令牌鉴权。
+账号或密码错误、会话无效或过期返回 401。浏览器来源不被允许时，登录和登出返回 403。缺少必填字段返回 422。
 
 ## 测试
 
