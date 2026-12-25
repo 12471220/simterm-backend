@@ -1,12 +1,14 @@
 import os
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
-from typing import Annotated
+from typing import Annotated, BinaryIO
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, SecretStr
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, SecretStr, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from . import files, sessions, users
@@ -34,6 +36,13 @@ class Principal(BaseModel):
 
 class UploadBatch(BaseModel):
     files: list[UploadFile]
+
+
+FileId = Annotated[int, Path(gt=0, le=2**63 - 1)]
+
+
+class FileLock(BaseModel):
+    is_lock: StrictBool
 
 
 @asynccontextmanager
@@ -72,8 +81,9 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -136,7 +146,13 @@ def logout(request: Request, response: Response) -> None:
 
 def file_manager(principal: Principal = Depends(current_user)) -> Principal:
     if not {"uploader", "admin"}.intersection(principal.roles):
-        raise HTTPException(403, "Upload or delete permission required")
+        raise HTTPException(403, "File management permission required")
+    return principal
+
+
+def file_admin(principal: Principal = Depends(file_manager)) -> Principal:
+    if "admin" not in principal.roles:
+        raise HTTPException(403, "Admin permission required")
     return principal
 
 
@@ -186,12 +202,58 @@ async def upload_files(
             raise HTTPException(500, "Could not store files") from exc
 
 
+@app.put(
+    "/api/files/{file_id}/lock",
+    status_code=204,
+    dependencies=[Depends(check_origin), Depends(file_admin)],
+)
+def set_file_lock(file_id: FileId, lock: FileLock) -> None:
+    files.set_lock(file_id, lock.is_lock)
+
+
+def download_source(file_id: FileId, _: Principal = Depends(file_admin)) -> Iterator[tuple[str, BinaryIO]]:
+    try:
+        name, stream = files.open_download(file_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "file not found") from exc
+    except OSError as exc:
+        raise HTTPException(500, "Could not open file from storage") from exc
+    # FastAPI closes the request-scoped dependency even if the client disconnects.
+    with stream:
+        yield name, stream
+
+
+@app.get(
+    "/api/files/{file_id}/download",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "content": {
+                "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+            }
+        }
+    },
+)
+def download_file(source: tuple[str, BinaryIO] = Depends(download_source)) -> StreamingResponse:
+    name, stream = source
+    return StreamingResponse(
+        iter(lambda: stream.read(256 * 1024), b""),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+            "Content-Length": str(os.fstat(stream.fileno()).st_size),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.delete("/api/files/{file_id}", status_code=204, dependencies=[Depends(check_origin)])
 def remove_file(
-    file_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
-    principal: Principal = Depends(file_manager),
+    file_id: FileId,
+    principal: Principal = Depends(file_admin),
 ) -> None:
     try:
-        files.remove(file_id, principal.id, admin="admin" in principal.roles)
+        files.remove(file_id, principal.id)
     except OSError as exc:
         raise HTTPException(500, "Could not delete file from storage") from exc

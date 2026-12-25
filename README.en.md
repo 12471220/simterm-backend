@@ -23,7 +23,7 @@ By default, the frontend uses a same-origin `/api` proxy to reach `http://127.0.
 
 ## Accounts and permissions
 
-Guests do not need an account. To test uploads or deletions, create local accounts as needed from the backend directory. Each command prompts you to enter and confirm a password.
+Guests do not need an account. To test uploads, downloads, locking, or deletion, create local accounts as needed from the backend directory. Each command prompts you to enter and confirm a password.
 
 ```sh
 uv run python -m app.create_user alice
@@ -31,11 +31,11 @@ uv run python -m app.create_user bob --role uploader
 uv run python -m app.create_user carol --role admin
 ```
 
-| Identity | List undeleted files | Upload | Delete |
+| Identity | List undeleted files | Upload | Download and delete |
 | --- | --- | --- | --- |
 | Guests, regular users, and other roles | All | No | None |
-| `uploader` | All | Yes | Own uploads only |
-| `admin` | All | Yes | Any file |
+| `uploader` | All | Yes | None |
+| `admin` | All | Yes | Unlocked files only |
 
 The username `guest` is reserved. Each account has one `role`, which defaults to `user`. Initialization adds this column to older user tables that lack it. Login responses return the role in a `roles` array, e.g. `{"id":"bob","roles":["uploader"]}`. The server reads the role from the database again for each protected request.
 
@@ -68,8 +68,12 @@ On page refresh, the frontend calls `GET /api/me` to restore the current identit
 
 At startup, the server initializes the `users`, `sessions`, and `uploaded_files` tables. The first upload creates the storage directory. Each file gets its own random storage key, so multiple files can share a name.
 
+Startup automatically adds the `is_lock` column to older `uploaded_files` tables. Existing files and new uploads start unlocked (`0`). A locked file has the value `1`. The API returns a boolean. Only users with the `admin` role can lock and unlock files. Even admins must unlock a locked file before downloading or deleting it.
+
 - `upload` supports multiple selections. Each file uses the same `files` form field. The backend records the original filename, size, uploader, and Unix timestamp in seconds.
-- `ls` lists undeleted files in descending ID order. **Anyone can read file metadata anonymously**, including IDs, filenames, sizes, uploaders, and upload times. The list excludes disk paths, storage keys, and file contents.
+- `ls` lists undeleted files in descending ID order. **Anyone can read file metadata anonymously**, including IDs, filenames, sizes, uploaders, upload times, and lock status. The list excludes disk paths, storage keys, and file contents.
+- `download "notes 1.txt"` downloads a file by its original name. Use `download --id 17` for duplicate names. The backend checks permissions and lock status by ID before streaming the file as an attachment.
+- `file-lock "notes 1.txt"` locks a file and `file-lock --unlock "notes 1.txt"` unlocks it. You can replace the name with `--id 17`. Repeating the same command keeps the same lock state.
 - For `rm "notes 1.txt"`, the frontend looks for an exact filename match. If several files match, specify an ID with `rm --id 17`. The backend checks permissions by file ID, deletes the file from disk, and writes `deleted_by` and `deleted_at` to the original record.
 
 **Only the audit record remains after deletion. It cannot restore the file contents.** Back up or migrate the SQLite database and upload directory together. Changing `SIMTERM_UPLOAD_DIR` only changes where the application reads and writes files. Move existing files to the new directory as well.
@@ -85,7 +89,9 @@ At startup, the server initializes the `users`, `sessions`, and `uploaded_files`
 | POST | `/api/logout` | Current session cookie | 204, no body |
 | GET | `/api/files` | None | 200, array of file metadata objects |
 | POST | `/api/files` | Session cookie and `multipart/form-data` with a `files` field for each file | 201, array of file metadata objects for this batch |
-| DELETE | `/api/files/{file_id}` | Session cookie and file ID | 204, no body |
+| GET | `/api/files/{file_id}/download` | Admin session cookie and file ID | 200, binary attachment with the original filename |
+| PUT | `/api/files/{file_id}/lock` | Admin session cookie and JSON, `{"is_lock":true}` to lock or `{"is_lock":false}` to unlock | 204, no body |
+| DELETE | `/api/files/{file_id}` | Admin session cookie and file ID | 204, no body |
 
 Example metadata for one file
 
@@ -95,7 +101,8 @@ Example metadata for one file
   "name": "notes 1.txt",
   "size": 3,
   "uploaded_by": "bob",
-  "uploaded_at": 1735689600
+  "uploaded_at": 1735689600,
+  "is_lock": false
 }
 ```
 
@@ -103,12 +110,12 @@ Example metadata for one file
 | --- | --- |
 | 400 | Too many files or plain text fields in the form |
 | 401 | Invalid username or password, or no valid session for a protected endpoint |
-| 403 | Untrusted browser origin, insufficient permissions, or an uploader trying to delete another user’s file |
-| 404 | File to delete does not exist or was already deleted |
+| 403 | Untrusted browser origin, insufficient permissions, or an attempt to download or delete a locked file |
+| 404 | File does not exist or was already deleted |
 | 411 | Upload request lacks a valid `Content-Length` |
 | 413 | Upload batch exceeds the size limit |
 | 415 | Upload request does not use `multipart/form-data` |
-| 422 | Missing required field, invalid filename, or invalid file ID |
+| 422 | Missing required field, invalid filename or file ID, or a non-boolean `is_lock` value |
 
 ## Tests
 

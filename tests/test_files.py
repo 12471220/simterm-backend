@@ -40,7 +40,8 @@ def test_upload_metadata_and_public_listing(client, tmp_path):
     assert [row["name"] for row in rows] == ["报告 1.txt", "报告 1.txt", "data.bin"]
     assert len({row["id"] for row in rows}) == 3
     for row in rows:
-        assert set(row) == {"id", "name", "size", "uploaded_by", "uploaded_at"}
+        assert set(row) == {"id", "name", "size", "uploaded_by", "uploaded_at", "is_lock"}
+        assert row["is_lock"] is False
         assert row["uploaded_by"] == "alice"
         assert before <= row["uploaded_at"] <= int(time())
     paths = list((tmp_path / "uploads").iterdir())
@@ -61,37 +62,80 @@ def test_guest_and_regular_user_cannot_write(client):
     assert not files.upload_directory().exists()
 
 
-def test_owner_and_admin_removal_keeps_audit_history(client):
+def test_only_admin_can_download_lock_or_remove_even_for_own_uploads(client):
     login(client, "alice", "uploader")
-    own, other = upload(client, ("same.txt", b"one"), ("same.txt", b"two")).json()
-    own_url = f"/api/files/{own['id']}"
-    other_url = f"/api/files/{other['id']}"
-    assert client.delete(own_url).status_code == 204
-    assert client.delete(own_url).status_code == 404
-    assert [p.read_bytes() for p in files.upload_directory().iterdir()] == [b"two"]
-    login(client, "bob", "uploader")
-    assert client.delete(other_url).status_code == 403
-    assert client.get("/api/files").json() == [other]
+    (row,) = upload(client, ("test.txt", b"one")).json()
+    url = f"/api/files/{row['id']}"
+
+    def denied(status):
+        assert client.get(url + "/download").status_code == status
+        for value in (True, False):
+            assert client.put(url + "/lock", json={"is_lock": value}).status_code == status
+        assert client.delete(url).status_code == status
+        assert client.get("/api/files").json() == [row]
+
+    denied(403)
+    login(client, "bob", "user")
+    denied(403)
+    client.post("/api/login/guest", json={})
+    denied(401)
+    assert [p.read_bytes() for p in files.upload_directory().iterdir()] == [b"one"]
+
+
+def test_lock_download_and_admin_removal_keep_audit_history(client):
+    login(client, "alice", "uploader")
+    data = b"\xff\x00" * 200_000
+    first, second = upload(client, ("报告 1.txt", data), ("报告 1.txt", b"")).json()
+    url = f"/api/files/{first['id']}"
 
     login(client, "charlie", "admin")
-    assert client.delete(other_url).status_code == 204
-    assert client.get("/api/files").json() == []
-    assert not list(files.upload_directory().iterdir())
+    for _ in range(2):
+        assert client.put(url + "/lock", json={"is_lock": True}).status_code == 204
+    files.initialize()
+    assert client.get("/api/files").json() == [second, {**first, "is_lock": True}]
+    for response in [client.get(url + "/download"), client.delete(url)]:
+        assert response.status_code == 403
+        assert response.json()["detail"] == "File is locked"
+    assert {p.read_bytes() for p in files.upload_directory().iterdir()} == {data, b""}
+    empty = client.get(f"/api/files/{second['id']}/download")
+    assert empty.status_code == 200 and empty.content == b""
+    with connection() as db:
+        assert db.execute("SELECT deleted_by, deleted_at FROM uploaded_files").fetchall() == [
+            (None, None), (None, None)
+        ]
+
+    assert client.put(url + "/lock", json={"is_lock": False}).status_code == 204
+    response = client.get(url + "/download")
+    assert response.status_code == 200
+    assert response.content == data
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["content-disposition"] == (
+        "attachment; filename*=UTF-8''%E6%8A%A5%E5%91%8A%201.txt"
+    )
+    assert response.headers["cache-control"] == "no-store"
+    assert client.delete(url).status_code == 204
+    assert client.delete(url).status_code == 404
+    assert client.get(url + "/download").status_code == 404
+    assert client.put(url + "/lock", json={"is_lock": True}).status_code == 404
+    assert client.get("/api/files").json() == [second]
+    assert [p.read_bytes() for p in files.upload_directory().iterdir()] == [b""]
     with connection() as db:
         records = db.execute(
             "SELECT uploaded_by, deleted_by, deleted_at >= uploaded_at "
             "FROM uploaded_files ORDER BY id"
         ).fetchall()
-    assert records == [("alice", "alice", 1), ("alice", "charlie", 1)]
+    assert records == [("alice", "charlie", 1), ("alice", None, None)]
     assert upload(client, ("admin.txt", b"text")).status_code == 201
 
 
 def test_role_changes_are_effective_without_relogin(client):
-    login(client, "alice", "uploader")
+    login(client, "alice", "admin")
     (row,) = upload(client, ("example", b"text")).json()
     with connection() as db:
         db.execute("UPDATE users SET role = 'user' WHERE username = 'alice'")
     assert client.delete(f"/api/files/{row['id']}").status_code == 403
+    assert client.get(f"/api/files/{row['id']}/download").status_code == 403
+    assert client.put(f"/api/files/{row['id']}/lock", json={"is_lock": True}).status_code == 403
     assert upload(client, ("new", b"data")).status_code == 403
 
 
@@ -99,7 +143,6 @@ def test_limits_and_invalid_names_leave_no_partial_uploads(client):
     login(client, "alice", "uploader")
     assert client.post("/api/files", files={"other": ("b", b"2")}).status_code == 422
     assert client.post("/api/files", json={}).status_code == 415
-    assert client.delete(f"/api/files/{2**63}").status_code == 422
     assert upload(client, ("a", b"1"), ("subdir/b", b"2")).status_code == 422
     assert upload(client, ("big", b"x" * 1024**2), ("b", b"y")).status_code == 413
     assert upload(client, *[("test", b"text")] * 5).status_code == 400
@@ -108,7 +151,7 @@ def test_limits_and_invalid_names_leave_no_partial_uploads(client):
 
 
 def test_storage_failure_does_not_change_directory(client, monkeypatch):
-    login(client, "alice", "uploader")
+    login(client, "alice", "admin")
     (row,) = upload(client, ("keep.txt", b"text")).json()
 
     def fail(*args, **kwargs):
@@ -128,6 +171,7 @@ def test_browser_writes_require_trusted_origin(client):
     headers = {"Origin": "https://untrusted.example"}
     assert client.post("/api/files", headers=headers).status_code == 403
     assert client.delete("/api/files/1", headers=headers).status_code == 403
+    assert client.put("/api/files/1/lock", headers=headers, json={"is_lock": True}).status_code == 403
 
 
 def test_failed_second_insert_rolls_back_metadata_and_storage(client):
@@ -147,11 +191,41 @@ def test_failed_second_insert_rolls_back_metadata_and_storage(client):
 
 
 def test_metadata_and_storage_survive_reinitialization(client):
-    login(client, "alice", "uploader")
+    login(client, "alice", "admin")
     keep, delete = upload(client, ("one", b"keep"), ("two", b"delete")).json()
     assert client.delete(f"/api/files/{delete['id']}").status_code == 204
+    # Recreate the previous schema with both live and deleted records.
+    with connection() as db:
+        db.execute("ALTER TABLE uploaded_files DROP COLUMN is_lock")
+    files.initialize()
     files.initialize()
     assert client.get("/api/files").json() == [keep]
     assert [file.read_bytes() for file in files.upload_directory().iterdir()] == [b"keep"]
     with connection() as db:
         assert db.execute("SELECT COUNT(*) FROM uploaded_files").fetchone() == (2,)
+        assert db.execute("SELECT is_lock FROM uploaded_files").fetchall() == [(0,), (0,)]
+
+
+def test_invalid_file_operations_and_missing_storage(client):
+    login(client, "alice", "admin")
+    (row,) = upload(client, ("one", b"text")).json()
+    url = f"/api/files/{row['id']}"
+    for body in [{}, {"is_lock": "false"}, {"is_lock": 2}]:
+        assert client.put(url + "/lock", json=body).status_code == 422
+    assert client.delete(f"/api/files/{2**63}").status_code == 422
+    assert client.get("/api/files/0/download").status_code == 422
+    assert client.put("/api/files/-1/lock", json={"is_lock": True}).status_code == 422
+    next(files.upload_directory().iterdir()).unlink()
+    assert client.get(url + "/download").status_code == 404
+    assert client.get("/api/files").json() == [row]
+
+
+def test_file_api_schema(client):
+    assert client.get("/docs").status_code == 200
+    schema = client.get("/openapi.json").json()
+    paths = schema["paths"]
+    assert "put" in paths["/api/files/{file_id}/lock"]
+    download = paths["/api/files/{file_id}/download"]["get"]
+    assert "application/octet-stream" in download["responses"]["200"]["content"]
+    info = schema["components"]["schemas"]["FileInfo"]
+    assert info["properties"]["is_lock"]["type"] == "boolean"

@@ -1,8 +1,10 @@
 import os
 import shutil
+import sqlite3
 from contextlib import ExitStack
 from pathlib import Path
 from time import time
+from typing import BinaryIO
 from uuid import uuid4
 
 from fastapi import HTTPException, UploadFile
@@ -18,6 +20,7 @@ class FileInfo(BaseModel):
     size: int
     uploaded_by: str
     uploaded_at: int
+    is_lock: bool
 
 
 def upload_directory() -> Path:
@@ -27,6 +30,7 @@ def upload_directory() -> Path:
 
 def initialize() -> None:
     with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("""
             CREATE TABLE IF NOT EXISTS uploaded_files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -35,22 +39,27 @@ def initialize() -> None:
                 size INTEGER NOT NULL,
                 uploaded_by TEXT NOT NULL REFERENCES users(username),
                 uploaded_at INTEGER NOT NULL,
+                is_lock INTEGER NOT NULL DEFAULT 0 CHECK (is_lock IN (0, 1)),
                 deleted_by TEXT REFERENCES users(username),
                 deleted_at INTEGER
             )
         """)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(uploaded_files)")}
+        if "is_lock" not in columns:
+            db.execute(
+                "ALTER TABLE uploaded_files ADD COLUMN is_lock "
+                "INTEGER NOT NULL DEFAULT 0 CHECK (is_lock IN (0, 1))"
+            )
 
 
 def list_files() -> list[FileInfo]:
     with connection() as db:
+        db.row_factory = sqlite3.Row
         rows = db.execute("""
-            SELECT id, name, size, uploaded_by, uploaded_at
+            SELECT id, name, size, uploaded_by, uploaded_at, is_lock
             FROM uploaded_files WHERE deleted_at IS NULL ORDER BY id DESC
         """)
-        return [
-            FileInfo(id=key, name=name, size=size, uploaded_by=owner, uploaded_at=timestamp)
-            for key, name, size, owner, timestamp in rows
-        ]
+        return [FileInfo(**row) for row in rows]
 
 
 def store(files: list[UploadFile], username: str) -> list[FileInfo]:
@@ -89,29 +98,52 @@ def store(files: list[UploadFile], username: str) -> list[FileInfo]:
                         size=size,
                         uploaded_by=username,
                         uploaded_at=timestamp,
+                        is_lock=False,
                     )
                 )
         cleanup.pop_all()
     return result
 
 
-def remove(file_id: int, username: str, *, admin: bool) -> None:
+def set_lock(file_id: int, is_lock: bool) -> None:
+    with connection() as db:
+        cursor = db.execute(
+            "UPDATE uploaded_files SET is_lock = ? WHERE id = ? AND deleted_at IS NULL",
+            (is_lock, file_id),
+        )
+        if not cursor.rowcount:
+            raise HTTPException(404, "file not found")
+
+
+def _unlocked_file(db: sqlite3.Connection, file_id: int) -> tuple[str, Path]:
+    row = db.execute(
+        "SELECT name, storage_key, is_lock FROM uploaded_files "
+        "WHERE id = ? AND deleted_at IS NULL",
+        (file_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, "file not found")
+    name, storage_key, is_lock = row
+    if is_lock:
+        raise HTTPException(403, "File is locked")
+    return name, upload_directory() / storage_key
+
+
+def open_download(file_id: int) -> tuple[str, BinaryIO]:
+    # Serialize the check and open with lock changes and deletion, then stream without a DB lock.
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            "SELECT storage_key, uploaded_by FROM uploaded_files "
-            "WHERE id = ? AND deleted_at IS NULL",
-            (file_id,),
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, "file not found")
-        storage_key, owner = row
-        if not admin and owner != username:
-            raise HTTPException(403, "permission declined: you can only remove your own files")
+        name, path = _unlocked_file(db, file_id)
+        return name, path.open("rb")
 
+
+def remove(file_id: int, username: str) -> None:
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _, path = _unlocked_file(db, file_id)
         db.execute(
             "UPDATE uploaded_files SET deleted_by = ?, deleted_at = ? WHERE id = ?",
             (username, int(time()), file_id),
         )
         # A failed unlink raises before commit, so the record remains visible.
-        (upload_directory() / storage_key).unlink()
+        path.unlink()

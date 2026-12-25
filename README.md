@@ -23,7 +23,7 @@ uv run dev
 
 ## 账号和权限
 
-访客无需创建账号。要测试上传或删除，在后端目录按需创建本地账号。命令会交互式读取密码并要求再次确认。
+访客无需创建账号。要测试上传、下载、锁定或删除，在后端目录按需创建本地账号。命令会交互式读取密码并要求再次确认。
 
 ```sh
 uv run python -m app.create_user alice
@@ -31,11 +31,11 @@ uv run python -m app.create_user bob --role uploader
 uv run python -m app.create_user carol --role admin
 ```
 
-| 身份 | 查看未删除文件 | 上传 | 删除 |
+| 身份 | 查看未删除文件 | 上传 | 下载和删除 |
 | --- | --- | --- | --- |
 | 访客、普通账号及其他角色 | 全部 | 无 | 无 |
-| `uploader` | 全部 | 允许 | 仅自己上传的文件 |
-| `admin` | 全部 | 允许 | 任意文件 |
+| `uploader` | 全部 | 允许 | 无 |
+| `admin` | 全部 | 允许 | 仅未锁定的文件 |
 
 `guest` 是保留用户名。每个账号存储一个 `role`，默认值为 `user`。初始化时会给缺少该列的旧用户表补齐字段。登录响应以 `roles` 数组返回角色，如 `{"id":"bob","roles":["uploader"]}`。服务端处理受保护的请求时会重新读取数据库中的角色。
 
@@ -68,8 +68,12 @@ uv run python -m app.create_user carol --role admin
 
 服务启动时自动初始化 `users`、`sessions` 和 `uploaded_files` 表。首次上传时创建文件目录。每份文件使用独立的随机存储键，同名文件可以并存。
 
+启动时会自动给旧版 `uploaded_files` 表补上 `is_lock` 字段。已有文件和新上传的文件默认未锁定（`0`），锁定后为 `1`。接口返回布尔值。只有 `admin` 可以加锁和解锁。锁定后，管理员也无法下载或删除文件，必须先解锁。
+
 - `upload` 支持多选。所有文件使用相同的 `files` 表单字段上传，后端记录原文件名、大小、上传人和 Unix 秒级时间戳。
-- `ls` 按 ID 倒序列出未删除文件。**文件元数据允许匿名读取**，包括 ID、文件名、大小、上传人和上传时间。列表不返回磁盘路径、存储键或文件内容。
+- `ls` 按 ID 倒序列出未删除文件。**文件元数据允许匿名读取**，包括 ID、文件名、大小、上传人、上传时间和锁定状态。列表不返回磁盘路径、存储键或文件内容。
+- `download "notes 1.txt"` 按原文件名下载，重名时用 `download --id 17`。后端按 ID 检查权限和锁定状态，再以附件形式返回文件。
+- `file-lock "notes 1.txt"` 锁定文件，`file-lock --unlock "notes 1.txt"` 解锁。也可以用 `--id 17` 替换文件名。重复执行同一命令不会反转锁定状态。
 - `rm "notes 1.txt"` 通过前端精确匹配文件名，遇到重名需用 `rm --id 17`。后端按 ID 校验权限并删除磁盘文件，在原记录写入 `deleted_by` 和 `deleted_at`。
 
 **删除后仅保留审计记录，无法从记录恢复文件内容。** 备份或迁移时应同时保存 SQLite 数据库和上传目录。修改 `SIMTERM_UPLOAD_DIR` 只改变应用读写的位置，已有文件需要随目录迁移。
@@ -85,7 +89,9 @@ uv run python -m app.create_user carol --role admin
 | POST | `/api/logout` | 当前会话 Cookie | 204，无响应体 |
 | GET | `/api/files` | 无 | 200，文件元数据数组 |
 | POST | `/api/files` | 会话 Cookie 和 `multipart/form-data`，每个文件使用 `files` 字段 | 201，本批上传的文件元数据数组 |
-| DELETE | `/api/files/{file_id}` | 会话 Cookie 和文件 ID | 204，无响应体 |
+| GET | `/api/files/{file_id}/download` | 管理员会话 Cookie 和文件 ID | 200，原文件名的二进制附件 |
+| PUT | `/api/files/{file_id}/lock` | 管理员会话 Cookie 和 JSON，`{"is_lock":true}` 加锁，`{"is_lock":false}` 解锁 | 204，无响应体 |
+| DELETE | `/api/files/{file_id}` | 管理员会话 Cookie 和文件 ID | 204，无响应体 |
 
 单个文件的元数据格式如下。
 
@@ -95,7 +101,8 @@ uv run python -m app.create_user carol --role admin
   "name": "notes 1.txt",
   "size": 3,
   "uploaded_by": "bob",
-  "uploaded_at": 1735689600
+  "uploaded_at": 1735689600,
+  "is_lock": false
 }
 ```
 
@@ -103,12 +110,12 @@ uv run python -m app.create_user carol --role admin
 | --- | --- |
 | 400 | 文件数超限，或表单中包含普通文本字段 |
 | 401 | 账号或密码错误，或受保护的接口缺少有效会话 |
-| 403 | 浏览器来源不受信任、角色权限不足，或上传者尝试删除他人的文件 |
-| 404 | 删除的文件不存在或已经删除 |
+| 403 | 浏览器来源不受信任、角色权限不足，或尝试下载或删除已锁定文件 |
+| 404 | 文件不存在或已经删除 |
 | 411 | 上传请求缺少有效的 `Content-Length` |
 | 413 | 上传批次超过大小上限 |
 | 415 | 上传请求未使用 `multipart/form-data` |
-| 422 | 缺少必填字段、文件名或文件 ID 无效 |
+| 422 | 缺少必填字段、文件名或文件 ID 无效，或 `is_lock` 不是布尔值 |
 
 ## 测试
 
