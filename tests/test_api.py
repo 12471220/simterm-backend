@@ -205,8 +205,9 @@ def test_user_deletion_revokes_all_sessions_and_preserves_file_history(client):
 
     with connection() as db:
         assert db.execute(
-            "SELECT password_hash, deleted_at > 0 FROM users WHERE username = ?", (name,)
-        ).fetchone() == ("", 1)
+            "SELECT password_hash, deleted_at > 0, last_login_at, last_login_ip "
+            "FROM users WHERE username = ?", (name,)
+        ).fetchone() == ("", 1, None, None)
         assert users.roles_for(db, name) == []
         assert db.execute("SELECT username FROM sessions").fetchall() == [("root",)]
         assert db.execute(
@@ -239,9 +240,9 @@ def test_deletion_between_password_check_and_session_creation(client, monkeypatc
     client.post("/api/login", json={"username": "root", "password": "test pass"})
     create_session = sessions.create
 
-    def delete_before_create(username, previous):
+    def delete_before_create(username, previous, ip):
         users.delete_user(username, actor="root")
-        return create_session(username, previous)
+        return create_session(username, previous, ip)
 
     monkeypatch.setattr(sessions, "create", delete_before_create)
     result = client.post("/api/login", json={"username": "alice", "password": "test pass"})

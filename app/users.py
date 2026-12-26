@@ -101,6 +101,10 @@ def initialize() -> None:
             db.execute("ALTER TABLE users_with_ids RENAME TO users")
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise sqlite3.IntegrityError("Invalid references after migrating user IDs")
+        if "last_login_at" not in columns:
+            db.execute("ALTER TABLE users ADD COLUMN last_login_at INTEGER")
+        if "last_login_ip" not in columns:
+            db.execute("ALTER TABLE users ADD COLUMN last_login_ip TEXT")
 
 
 def roles_for(db: sqlite3.Connection, username: str) -> list[str]:
@@ -204,7 +208,8 @@ def delete_user(target: str | int, *, actor: str) -> None:
 
         # File and grant history reference usernames. Retire the name and erase credentials.
         result = db.execute(
-            "UPDATE users SET password_hash = '', deleted_at = ? "
+            "UPDATE users SET password_hash = '', deleted_at = ?, "
+            "last_login_at = NULL, last_login_ip = NULL "
             "WHERE username = ? AND deleted_at IS NULL",
             (int(time()), username),
         )

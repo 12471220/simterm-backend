@@ -82,6 +82,10 @@ After a successful account login, the browser stores the `session_id` cookie rec
 
 On page refresh, the frontend calls `GET /api/me` to restore the current identity. `logout` revokes the current session and instructs the browser to delete the cookie. Sessions on other devices remain valid. Switching to guest access revokes the account session sent by the current browser. Guests have no persistent session and must log in again after refreshing the page.
 
+Login and session recovery return the client IP for the request in the `X-Current-IP` response header. For account sessions, `X-Last-Login-At` (Unix seconds) and `X-Last-Login-IP` describe the most recent successful login before this session began. The server omits unavailable headers. The IP comes from the ASGI client address. Configure trusted proxies when deploying behind a reverse proxy, or the terminal may show the proxy address.
+
+Startup migrates existing databases automatically. Each account keeps the time and IP of its latest successful login. Each session keeps a snapshot of the previous login at session creation. Refreshing, failed logins and guest access leave the account record unchanged. Deleting the account clears this information.
+
 ## Files and audit records
 
 At startup, the server initializes the `uploaded_files` table. The first upload creates the storage directory. Each file gets its own random storage key, so multiple files can share a name.

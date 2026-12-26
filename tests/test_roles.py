@@ -48,10 +48,10 @@ def test_single_role_migration_preserves_sessions_files_and_custom_roles():
 
     users.initialize()
     users.initialize()
-    assert sessions.lookup(token) == ("bob", ["admin"])
+    assert sessions.lookup(token) == sessions.Session("bob", ["admin"], sessions.PreviousLogin(None, None))
     with connection() as db:
         assert [r[1] for r in db.execute("PRAGMA table_info(users)")] == [
-            "id", "username", "password_hash", "deleted_at"
+            "id", "username", "password_hash", "deleted_at", "last_login_at", "last_login_ip"
         ]
         assert db.execute("SELECT DISTINCT password_hash FROM users").fetchall() == [("original-hash",)]
         assert users.roles_for(db, "alice") == ["user"]

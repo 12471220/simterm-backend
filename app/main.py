@@ -1,6 +1,7 @@
 import os
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
+from ipaddress import ip_address
 from typing import Annotated, BinaryIO
 from urllib.parse import quote
 
@@ -22,6 +23,21 @@ DEFAULT_ORIGINS = (
 ORIGINS = [origin.strip() for origin in os.getenv("SIMTERM_CORS_ORIGINS", DEFAULT_ORIGINS).split(",")]
 if "*" in ORIGINS:
     raise ValueError("SIMTERM_CORS_ORIGINS must list explicit origins")
+
+IP_HEADERS = {
+    "X-Current-IP": {
+        "description": "Client IP for this request, if known.",
+        "schema": {"type": "string"},
+    },
+}
+LOGIN_HEADERS = {
+    **IP_HEADERS,
+    "X-Last-Login-At": {
+        "description": "Previous successful login before this session, in Unix seconds, if known.",
+        "schema": {"type": "integer"},
+    },
+    "X-Last-Login-IP": {"description": "Previous login IP, if known.", "schema": {"type": "string"}},
+}
 
 
 class Credentials(BaseModel):
@@ -85,6 +101,28 @@ def secure_cookie(request: Request) -> bool:
     return request.url.scheme == "https" or os.getenv("SIMTERM_COOKIE_SECURE") == "true"
 
 
+def client_ip(request: Request) -> str | None:
+    # Leave forwarded-header trust to the ASGI server.
+    if request.client is None:
+        return None
+    try:
+        return str(ip_address(request.client.host.partition("%")[0]))
+    except ValueError:
+        return None
+
+
+def set_login_headers(
+    response: Response, ip: str | None, previous: sessions.PreviousLogin | None = None
+) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    if ip:
+        response.headers["X-Current-IP"] = ip
+    if previous is not None and previous.at is not None:
+        response.headers["X-Last-Login-At"] = str(previous.at)
+        if previous.ip:
+            response.headers["X-Last-Login-IP"] = previous.ip
+
+
 def end_session(request: Request, response: Response) -> None:
     sessions.revoke(request.cookies.get(COOKIE_NAME))
     response.delete_cookie(
@@ -99,7 +137,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
     allow_headers=["Content-Type"],
-    expose_headers=["Content-Disposition"],
+    expose_headers=["Content-Disposition", *LOGIN_HEADERS],
 )
 
 
@@ -114,17 +152,21 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/login", dependencies=[Depends(check_origin)])
+@app.post(
+    "/api/login", dependencies=[Depends(check_origin)], responses={200: {"headers": LOGIN_HEADERS}}
+)
 def login(credentials: Credentials, request: Request, response: Response) -> Principal:
     username = credentials.username.strip()
     roles = users.authenticate(username, credentials.password.get_secret_value())
     if roles is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Login incorrect")
 
-    token = sessions.create(username, request.cookies.get(COOKIE_NAME))
-    if token is None:
+    ip = client_ip(request)
+    created = sessions.create(username, request.cookies.get(COOKIE_NAME), ip)
+    if created is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Login incorrect")
-    response.headers["Cache-Control"] = "no-store"
+    token, previous = created
+    set_login_headers(response, ip, previous)
     response.set_cookie(
         COOKIE_NAME,
         token,
@@ -137,24 +179,36 @@ def login(credentials: Credentials, request: Request, response: Response) -> Pri
     return Principal(id=username, roles=roles)
 
 
-@app.post("/api/login/guest", dependencies=[Depends(check_origin)])
+@app.post(
+    "/api/login/guest", dependencies=[Depends(check_origin)], responses={200: {"headers": IP_HEADERS}}
+)
 def guest_login(request: Request, response: Response) -> Principal:
     if COOKIE_NAME in request.cookies:
         end_session(request, response)
+    set_login_headers(response, client_ip(request))
     return Principal(id="guest", roles=["guest"])
 
 
-# use cookie to inspect user info
-@app.get("/api/me")
-def current_user(request: Request, response: Response) -> Principal:
-    user = sessions.lookup(request.cookies.get(COOKIE_NAME))
-    if user is None:
+def current_session(request: Request, response: Response) -> sessions.Session:
+    session = sessions.lookup(request.cookies.get(COOKIE_NAME))
+    if session is None:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED, "Not logged in", headers={"Cache-Control": "no-store"}
         )
     response.headers["Cache-Control"] = "no-store"
-    username, roles = user
-    return Principal(id=username, roles=roles)
+    return session
+
+
+def current_user(session: sessions.Session = Depends(current_session)) -> Principal:
+    return Principal(id=session.username, roles=session.roles)
+
+
+@app.get("/api/me", responses={200: {"headers": LOGIN_HEADERS}})
+def me(
+    request: Request, response: Response, session: sessions.Session = Depends(current_session)
+) -> Principal:
+    set_login_headers(response, client_ip(request), session.previous_login)
+    return current_user(session)
 
 
 @app.post("/api/logout", status_code=204, dependencies=[Depends(check_origin)])
