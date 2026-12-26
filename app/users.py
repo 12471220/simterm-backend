@@ -1,13 +1,13 @@
 import sqlite3
+from collections.abc import Iterable
 from secrets import token_urlsafe
+from time import time
 
 from argon2 import Type
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 
 from .database import connection
-
-DEFAULT_ROLE = "user"
 
 # Keep hash generation stable across upgrades to pwdlib and argon2-cffi.
 _passwords = PasswordHash([
@@ -29,44 +29,132 @@ def initialize() -> None:
         db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY NOT NULL,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'user'
+                password_hash TEXT NOT NULL
             )
         """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS roles (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE CHECK (trim(name) <> ''),
+                description TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS granted (
+                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
+                role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+                granted_at INTEGER NOT NULL,
+                granted_by TEXT REFERENCES users(username) ON DELETE SET NULL,
+                PRIMARY KEY (username, role_id)
+            )
+        """)
+        db.executemany(
+            "INSERT INTO roles (name, description) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
+            [
+                ("admin", "Manage roles and files"),
+                ("uploader", "Upload files"),
+                ("downloader", "Download unlocked files"),
+            ],
+        )
+
+        # Move legacy grants once, in the same transaction as the schema change.
+        # Dropping just the column leaves account, session and file references intact.
         columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-        if "role" not in columns:
-            db.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+        if "role" in columns:
+            db.execute("""
+                INSERT INTO roles (name)
+                SELECT DISTINCT role FROM users WHERE trim(role) <> ''
+                ON CONFLICT(name) DO NOTHING
+            """)
+            db.execute("""
+                INSERT INTO granted (username, role_id, granted_at)
+                SELECT users.username, roles.id, ? FROM users JOIN roles ON roles.name = users.role
+                WHERE users.role IS NOT NULL
+                ON CONFLICT(username, role_id) DO NOTHING
+            """, (int(time()),))
+            db.execute("ALTER TABLE users DROP COLUMN role")
 
 
-def create_user(username: str, password: str, role: str = DEFAULT_ROLE) -> None:
+def roles_for(db: sqlite3.Connection, username: str) -> list[str]:
+    rows = db.execute(
+        "SELECT roles.name FROM granted JOIN roles ON roles.id = granted.role_id "
+        "WHERE granted.username = ? ORDER BY roles.name",
+        (username,),
+    )
+    return [row[0] for row in rows]
+
+
+def _grant(db: sqlite3.Connection, username: str, role: str, granted_by: str | None) -> None:
+    db.execute(
+        "INSERT INTO granted (username, role_id, granted_at, granted_by) "
+        "VALUES (?, (SELECT id FROM roles WHERE name = ?), ?, ?) "
+        "ON CONFLICT(username, role_id) DO NOTHING",
+        (username, role, int(time()), granted_by),
+    )
+
+
+def create_user(
+    username: str, password: str, roles: Iterable[str] = (), *, role: str | None = None
+) -> None:
     username = username.strip()
     if not username or username.casefold() == "guest":
         raise ValueError("Username cannot be empty or guest.")
     if not password:
         raise ValueError("Password cannot be empty.")
 
-    role = role.strip()
-    if not role:
+    # Accept the original single-role argument as well as multiple roles.
+    if isinstance(roles, str):
+        roles = (roles,)
+    names = {name.strip() for name in roles}
+    if role is not None:
+        names.add(role.strip())
+    if "" in names:
         raise ValueError("Role cannot be empty.")
+    if any(name.casefold() == "guest" for name in names):
+        raise ValueError("Guest is reserved.")
 
     password_hash = _passwords.hash(password)
     with connection() as db:
         try:
             db.execute(
-                "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-                (username, password_hash, role),
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (username, password_hash),
             )
         except sqlite3.IntegrityError as exc:
             raise ValueError("Username already exists.") from exc
+        for name in sorted(names):
+            db.execute("INSERT INTO roles (name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,))
+            _grant(db, username, name, None)
 
 
-def authenticate(username: str, password: str) -> str | None:
-    """Return the stored role on success, or None for invalid credentials."""
+def change_role(username: str, role: str, *, actor: str, grant: bool) -> list[str]:
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        # Check under the write lock as another admin may have revoked this grant.
+        if "admin" not in roles_for(db, actor):
+            raise PermissionError("Admin permission required")
+        if not db.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+            raise LookupError("User not found")
+        if not db.execute("SELECT 1 FROM roles WHERE name = ?", (role,)).fetchone():
+            raise LookupError("Role not found")
+        if grant:
+            _grant(db, username, role, actor)
+        else:
+            db.execute(
+                "DELETE FROM granted WHERE username = ? AND role_id = "
+                "(SELECT id FROM roles WHERE name = ?)",
+                (username, role),
+            )
+        return roles_for(db, username)
+
+
+def authenticate(username: str, password: str) -> list[str] | None:
+    """An empty role list is a valid login. Only None indicates invalid credentials."""
     with connection() as db:
         row = db.execute(
-            "SELECT password_hash, role FROM users WHERE username = ?", (username,)
+            "SELECT password_hash FROM users WHERE username = ?", (username,)
         ).fetchone()
 
-    # Do the same password verification work for unknown users.
-    valid = _passwords.verify(password, row[0] if row else _dummy_hash)
-    return row[1] if row is not None and valid else None
+        # Do the same password verification work for unknown users.
+        valid = _passwords.verify(password, row[0] if row else _dummy_hash)
+        return roles_for(db, username) if row is not None and valid else None

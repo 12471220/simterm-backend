@@ -29,15 +29,25 @@ Guests do not need an account. To test uploads, downloads, locking, or deletion,
 uv run python -m app.create_user alice
 uv run python -m app.create_user bob --role uploader
 uv run python -m app.create_user carol --role admin
+uv run python -m app.create_user dana --role uploader --role downloader
 ```
 
-| Identity | List undeleted files | Upload | Download and delete |
-| --- | --- | --- | --- |
-| Guests, regular users, and other roles | All | No | None |
-| `uploader` | All | Yes | None |
-| `admin` | All | Yes | Unlocked files only |
+| Identity | List undeleted files | Upload | Download | Delete |
+| --- | --- | --- | --- | --- |
+| Guests, accounts without roles, and other roles | All | No | No | No |
+| `uploader` | All | Yes | No | No |
+| `downloader` | All | No | Unlocked files only | No |
+| `admin` | All | Yes | Unlocked files only | Unlocked files only |
 
-The username `guest` is reserved. Each account has one `role`, which defaults to `user`. Initialization adds this column to older user tables that lack it. Login responses return the role in a `roles` array, e.g. `{"id":"bob","roles":["uploader"]}`. The server reads the role from the database again for each protected request.
+New accounts have no roles by default. Login and session recovery both return `{"id":"alice","roles":[]}` for such an account. Repeat `--role` to assign multiple roles. Duplicate entries count once. Accounts get the combined permissions of all their roles. The identity `guest` is reserved for visitors.
+
+Admins can run `grant alice downloader` and `revoke alice downloader` in SimTerm. The account and role must already exist. Initialization adds any missing built-in roles (`admin`, `uploader`, and `downloader`). Local account creation can also define custom roles. The server reads current grants for every protected request. Signed-in users can run `whoami` to refresh the terminal command list.
+
+### Database migration
+
+On startup or local account creation, the backend migrates existing `users.role` values into `roles` and `granted` before removing the old column. Existing `user` and custom roles are preserved. Accounts from schemas without a role column keep an empty role list.
+
+`roles` stores role names and descriptions. Each row in `granted` represents one active assignment with the composite primary key `(username, role_id)`. The `granted_at` timestamp records the grant or migration time in Unix seconds. The admin session supplies `granted_by`, which is null for local account creation and migration. Revocation removes only the corresponding assignment.
 
 ## Environment configuration
 
@@ -66,7 +76,7 @@ On page refresh, the frontend calls `GET /api/me` to restore the current identit
 
 ## Files and audit records
 
-At startup, the server initializes the `users`, `sessions`, and `uploaded_files` tables. The first upload creates the storage directory. Each file gets its own random storage key, so multiple files can share a name.
+At startup, the server initializes the `uploaded_files` table. The first upload creates the storage directory. Each file gets its own random storage key, so multiple files can share a name.
 
 Startup automatically adds the `is_lock` column to older `uploaded_files` tables. Existing files and new uploads start unlocked (`0`). A locked file has the value `1`. The API returns a boolean. Only users with the `admin` role can lock and unlock files. Even admins must unlock a locked file before downloading or deleting it.
 
@@ -87,9 +97,11 @@ Startup automatically adds the `is_lock` column to older `uploaded_files` tables
 | POST | `/api/login/guest` | `{}` | 200, `{"id":"guest","roles":["guest"]}` |
 | GET | `/api/me` | Session cookie | 200, current identity object |
 | POST | `/api/logout` | Current session cookie | 204, no body |
+| POST | `/api/roles/grant` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after the grant |
+| POST | `/api/roles/revoke` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after revocation |
 | GET | `/api/files` | None | 200, array of file metadata objects |
 | POST | `/api/files` | Session cookie and `multipart/form-data` with a `files` field for each file | 201, array of file metadata objects for this batch |
-| GET | `/api/files/{file_id}/download` | Admin session cookie and file ID | 200, binary attachment with the original filename |
+| GET | `/api/files/{file_id}/download` | Session cookie for `downloader` or `admin` and file ID | 200, binary attachment with the original filename |
 | PUT | `/api/files/{file_id}/lock` | Admin session cookie and JSON, `{"is_lock":true}` to lock or `{"is_lock":false}` to unlock | 204, no body |
 | DELETE | `/api/files/{file_id}` | Admin session cookie and file ID | 204, no body |
 
@@ -111,7 +123,7 @@ Example metadata for one file
 | 400 | Too many files or plain text fields in the form |
 | 401 | Invalid username or password, or no valid session for a protected endpoint |
 | 403 | Untrusted browser origin, insufficient permissions, or an attempt to download or delete a locked file |
-| 404 | File does not exist or was already deleted |
+| 404 | Unknown account or role, or a missing or deleted file |
 | 411 | Upload request lacks a valid `Content-Length` |
 | 413 | Upload batch exceeds the size limit |
 | 415 | Upload request does not use `multipart/form-data` |

@@ -29,15 +29,25 @@ uv run dev
 uv run python -m app.create_user alice
 uv run python -m app.create_user bob --role uploader
 uv run python -m app.create_user carol --role admin
+uv run python -m app.create_user dana --role uploader --role downloader
 ```
 
-| 身份 | 查看未删除文件 | 上传 | 下载和删除 |
-| --- | --- | --- | --- |
-| 访客、普通账号及其他角色 | 全部 | 无 | 无 |
-| `uploader` | 全部 | 允许 | 无 |
-| `admin` | 全部 | 允许 | 仅未锁定的文件 |
+| 身份 | 查看未删除文件 | 上传 | 下载 | 删除 |
+| --- | --- | --- | --- | --- |
+| 访客、无角色账号及其他角色 | 全部 | 无 | 无 | 无 |
+| `uploader` | 全部 | 允许 | 无 | 无 |
+| `downloader` | 全部 | 无 | 仅未锁定的文件 | 无 |
+| `admin` | 全部 | 允许 | 仅未锁定的文件 | 仅未锁定的文件 |
 
-`guest` 是保留用户名。每个账号存储一个 `role`，默认值为 `user`。初始化时会给缺少该列的旧用户表补齐字段。登录响应以 `roles` 数组返回角色，如 `{"id":"bob","roles":["uploader"]}`。服务端处理受保护的请求时会重新读取数据库中的角色。
+新账号默认没有角色，登录和恢复会话都返回 `{"id":"alice","roles":[]}`。重复使用 `--role` 可以指定多个角色，重复的角色只保存一次。账号拥有各角色权限的并集。`guest` 是保留的访客身份。
+
+管理员可以在 SimTerm 终端执行 `grant alice downloader` 和 `revoke alice downloader`。目标账号和角色必须已存在。初始化时会补齐 `admin`、`uploader` 和 `downloader` 三个预置角色，本地建号时也可指定自定义角色。服务端每次鉴权都读取当前授权。已登录的用户可执行 `whoami` 刷新终端命令列表。
+
+### 数据库迁移
+
+启动服务或运行建号命令时，后端自动把旧的 `users.role` 迁移到 `roles` 和 `granted` 表，再移除旧列。已有的 `user` 和自定义角色会保留。原来没有角色列的账号保持无角色。
+
+`roles` 存储角色名称和说明。`granted` 每行记录一次有效授权，联合主键为 `(username, role_id)`。`granted_at` 记录授权或迁移时的 Unix 秒数，`granted_by` 来自管理员会话，建号和迁移时为空。撤销时只删除对应的授权行。
 
 ## 环境配置
 
@@ -66,7 +76,7 @@ uv run python -m app.create_user carol --role admin
 
 ## 文件与审计
 
-服务启动时自动初始化 `users`、`sessions` 和 `uploaded_files` 表。首次上传时创建文件目录。每份文件使用独立的随机存储键，同名文件可以并存。
+服务启动时自动初始化 `uploaded_files` 表。首次上传时创建文件目录。每份文件使用独立的随机存储键，同名文件可以并存。
 
 启动时会自动给旧版 `uploaded_files` 表补上 `is_lock` 字段。已有文件和新上传的文件默认未锁定（`0`），锁定后为 `1`。接口返回布尔值。只有 `admin` 可以加锁和解锁。锁定后，管理员也无法下载或删除文件，必须先解锁。
 
@@ -87,9 +97,11 @@ uv run python -m app.create_user carol --role admin
 | POST | `/api/login/guest` | `{}` | 200，`{"id":"guest","roles":["guest"]}` |
 | GET | `/api/me` | 会话 Cookie | 200，当前身份对象 |
 | POST | `/api/logout` | 当前会话 Cookie | 204，无响应体 |
+| POST | `/api/roles/grant` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，授权后目标账号的身份对象 |
+| POST | `/api/roles/revoke` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，撤销后目标账号的身份对象 |
 | GET | `/api/files` | 无 | 200，文件元数据数组 |
 | POST | `/api/files` | 会话 Cookie 和 `multipart/form-data`，每个文件使用 `files` 字段 | 201，本批上传的文件元数据数组 |
-| GET | `/api/files/{file_id}/download` | 管理员会话 Cookie 和文件 ID | 200，原文件名的二进制附件 |
+| GET | `/api/files/{file_id}/download` | `downloader` 或 `admin` 的会话 Cookie 和文件 ID | 200，原文件名的二进制附件 |
 | PUT | `/api/files/{file_id}/lock` | 管理员会话 Cookie 和 JSON，`{"is_lock":true}` 加锁，`{"is_lock":false}` 解锁 | 204，无响应体 |
 | DELETE | `/api/files/{file_id}` | 管理员会话 Cookie 和文件 ID | 204，无响应体 |
 
@@ -111,7 +123,7 @@ uv run python -m app.create_user carol --role admin
 | 400 | 文件数超限，或表单中包含普通文本字段 |
 | 401 | 账号或密码错误，或受保护的接口缺少有效会话 |
 | 403 | 浏览器来源不受信任、角色权限不足，或尝试下载或删除已锁定文件 |
-| 404 | 文件不存在或已经删除 |
+| 404 | 目标账号或角色不存在，或文件不存在或已经删除 |
 | 411 | 上传请求缺少有效的 `Content-Length` |
 | 413 | 上传批次超过大小上限 |
 | 415 | 上传请求未使用 `multipart/form-data` |

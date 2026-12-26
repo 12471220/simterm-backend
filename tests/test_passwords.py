@@ -43,4 +43,4 @@ def test_existing_hash_still_authenticates(database):
             "INSERT INTO users (username, password_hash) VALUES (?, ?)",
             ("existing", old_hash),
         )
-    assert users.authenticate("existing", "example password for test") == "user"
+    assert users.authenticate("existing", "example password for test") == []

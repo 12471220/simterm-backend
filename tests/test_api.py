@@ -11,6 +11,7 @@ from app.main import app
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SIMTERM_DB_PATH", str(tmp_path / "test.sqlite3"))
+    monkeypatch.setenv("SIMTERM_UPLOAD_DIR", str(tmp_path / "uploads"))
     with TestClient(app) as client:
         yield client
 
@@ -28,17 +29,19 @@ def test_login(client):
         "/api/login", json={"username": "alice", "password": "test pass"}
     )
     assert response.status_code == 200
-    assert response.json() == {"id": "alice", "roles": ["user"]}
+    assert response.json() == {"id": "alice", "roles": []}
+    assert client.get("/api/me").json() == response.json()
 
 
-def test_login_returns_stored_role(client):
-    users.create_user("bob", "test pass", role="editor")
+def test_login_returns_stored_roles(client):
+    users.create_user("bob", "test pass", roles=["uploader", "editor", "editor"])
     response = client.post(
         "/api/login",
-        json={"username": "bob", "password": "test pass", "role": "other"},
+        json={"username": "bob", "password": "test pass", "role": "other", "roles": ["admin"]},
     )
     assert response.status_code == 200
-    assert response.json() == {"id": "bob", "roles": ["editor"]}
+    assert response.json() == {"id": "bob", "roles": ["editor", "uploader"]}
+    assert client.get("/api/me").json() == response.json()
 
 
 def test_empty_role_rejected(client):
@@ -61,9 +64,10 @@ def test_migrate_existing_accounts(tmp_path, monkeypatch):
     users.initialize()
     with closing(sqlite3.connect(path)) as db:
         assert db.execute(
-            "SELECT password_hash, role FROM users WHERE username = 'existing'"
-        ).fetchone() == ("original-hash", "user")
-    assert users.authenticate("bob", "test pass") == "editor"
+            "SELECT password_hash FROM users WHERE username = 'existing'"
+        ).fetchone() == ("original-hash",)
+        assert users.roles_for(db, "existing") == []
+    assert users.authenticate("bob", "test pass") == ["editor"]
 
 
 def test_invalid_credentials(client):
@@ -87,7 +91,7 @@ def test_cannot_replace_existing_user_or_register_guest(client):
     for username in ("guest", " ", "alice"):
         with pytest.raises(ValueError):
             users.create_user(username, "replacement")
-    assert users.authenticate("alice", "original") == "user"
+    assert users.authenticate("alice", "original") == []
 
 
 def test_frontend_preflight(client):

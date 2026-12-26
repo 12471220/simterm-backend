@@ -2,6 +2,7 @@ from hashlib import sha256
 from secrets import token_urlsafe
 from time import time
 
+from . import users
 from .database import connection
 
 MAX_AGE = 7 * 24 * 60 * 60
@@ -40,18 +41,21 @@ def create(username: str, previous: str | None) -> str:
     return token
 
 
-def lookup(token: str | None) -> tuple[str, str] | None:
+def lookup(token: str | None) -> tuple[str, list[str]] | None:
     if not token:
         return None
     with connection() as db:
-        return db.execute(
+        row = db.execute(
             """
-            SELECT users.username, users.role
+            SELECT users.username
             FROM sessions JOIN users USING (username)
             WHERE sessions.session_id_hash = ? AND sessions.expires_at > ?
             """,
             (_digest(token), int(time())),
         ).fetchone()
+        if row is None:
+            return None
+        return row[0], users.roles_for(db, row[0])
 
 
 def revoke(token: str | None) -> None:

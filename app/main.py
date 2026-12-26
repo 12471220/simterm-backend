@@ -8,7 +8,7 @@ from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, Up
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, SecretStr, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from . import files, sessions, users
@@ -32,6 +32,12 @@ class Credentials(BaseModel):
 class Principal(BaseModel):
     id: str
     roles: list[str]
+
+
+class RoleChange(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    username: str = Field(min_length=1)
+    role: str = Field(min_length=1)
 
 
 class UploadBatch(BaseModel):
@@ -101,8 +107,8 @@ def health() -> dict[str, str]:
 @app.post("/api/login", dependencies=[Depends(check_origin)])
 def login(credentials: Credentials, request: Request, response: Response) -> Principal:
     username = credentials.username.strip()
-    role = users.authenticate(username, credentials.password.get_secret_value())
-    if role is None:
+    roles = users.authenticate(username, credentials.password.get_secret_value())
+    if roles is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Login incorrect")
 
     token = sessions.create(username, request.cookies.get(COOKIE_NAME))
@@ -116,7 +122,7 @@ def login(credentials: Credentials, request: Request, response: Response) -> Pri
         secure=secure_cookie(request),
         samesite="lax",
     )
-    return Principal(id=username, roles=[role])
+    return Principal(id=username, roles=roles)
 
 
 @app.post("/api/login/guest", dependencies=[Depends(check_origin)])
@@ -135,8 +141,8 @@ def current_user(request: Request, response: Response) -> Principal:
             status.HTTP_401_UNAUTHORIZED, "Not logged in", headers={"Cache-Control": "no-store"}
         )
     response.headers["Cache-Control"] = "no-store"
-    username, role = user
-    return Principal(id=username, roles=[role])
+    username, roles = user
+    return Principal(id=username, roles=roles)
 
 
 @app.post("/api/logout", status_code=204, dependencies=[Depends(check_origin)])
@@ -150,10 +156,30 @@ def file_manager(principal: Principal = Depends(current_user)) -> Principal:
     return principal
 
 
-def file_admin(principal: Principal = Depends(file_manager)) -> Principal:
+def admin_user(principal: Principal = Depends(current_user)) -> Principal:
     if "admin" not in principal.roles:
         raise HTTPException(403, "Admin permission required")
     return principal
+
+
+def apply_role_change(change: RoleChange, admin: Principal, *, grant: bool) -> Principal:
+    try:
+        roles = users.change_role(change.username, change.role, actor=admin.id, grant=grant)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    return Principal(id=change.username, roles=roles)
+
+
+@app.post("/api/roles/grant", dependencies=[Depends(check_origin)])
+def grant_role(change: RoleChange, admin: Principal = Depends(admin_user)) -> Principal:
+    return apply_role_change(change, admin, grant=True)
+
+
+@app.post("/api/roles/revoke", dependencies=[Depends(check_origin)])
+def revoke_role(change: RoleChange, admin: Principal = Depends(admin_user)) -> Principal:
+    return apply_role_change(change, admin, grant=False)
 
 
 @app.get("/api/files")
@@ -205,13 +231,17 @@ async def upload_files(
 @app.put(
     "/api/files/{file_id}/lock",
     status_code=204,
-    dependencies=[Depends(check_origin), Depends(file_admin)],
+    dependencies=[Depends(check_origin), Depends(admin_user)],
 )
 def set_file_lock(file_id: FileId, lock: FileLock) -> None:
     files.set_lock(file_id, lock.is_lock)
 
 
-def download_source(file_id: FileId, _: Principal = Depends(file_admin)) -> Iterator[tuple[str, BinaryIO]]:
+def download_source(
+    file_id: FileId, principal: Principal = Depends(current_user)
+) -> Iterator[tuple[str, BinaryIO]]:
+    if not {"downloader", "admin"}.intersection(principal.roles):
+        raise HTTPException(403, "Download permission required")
     try:
         name, stream = files.open_download(file_id)
     except FileNotFoundError as exc:
@@ -251,7 +281,7 @@ def download_file(source: tuple[str, BinaryIO] = Depends(download_source)) -> St
 @app.delete("/api/files/{file_id}", status_code=204, dependencies=[Depends(check_origin)])
 def remove_file(
     file_id: FileId,
-    principal: Principal = Depends(file_admin),
+    principal: Principal = Depends(admin_user),
 ) -> None:
     try:
         files.remove(file_id, principal.id)

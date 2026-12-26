@@ -7,7 +7,9 @@ from . import users
 def main() -> None:
     parser = ArgumentParser(description="Create a local SimTerm user.")
     parser.add_argument("username")
-    parser.add_argument("--role", default=users.DEFAULT_ROLE, help="Account role (default: %(default)s)")
+    parser.add_argument(
+        "--role", action="append", default=[], help="Repeat for multiple roles (default: none)"
+    )
     args = parser.parse_args()
 
     password = getpass("Password: ")
@@ -16,7 +18,7 @@ def main() -> None:
 
     users.initialize()
     try:
-        users.create_user(args.username, password, role=args.role)
+        users.create_user(args.username, password, roles=args.role)
     except ValueError as exc:
         parser.error(str(exc))
     print(f"Created user {args.username.strip()}.")

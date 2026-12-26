@@ -8,12 +8,13 @@ from app.database import connection
 from app.main import app
 
 ACCOUNT = {"username": "alice", "password": "test password"}
-PRINCIPAL = {"id": "alice", "roles": ["user"]}
+PRINCIPAL = {"id": "alice", "roles": []}
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setenv("SIMTERM_DB_PATH", str(tmp_path / "sessions.sqlite3"))
+    monkeypatch.setenv("SIMTERM_UPLOAD_DIR", str(tmp_path / "uploads"))
     with TestClient(app) as client:
         users.create_user(**ACCOUNT)
         yield client
@@ -32,13 +33,14 @@ def test_login_and_restore_with_current_role(client):
         ).fetchone()
         assert digest == sha256(client.cookies["session_id"].encode()).hexdigest()
         assert lifetime == 7 * 24 * 60 * 60
-        db.execute("UPDATE users SET role = 'editor' WHERE username = 'alice'")
+    users.create_user("bob", "test pass", role="admin")
+    users.change_role("alice", "uploader", actor="bob", grant=True)
 
     sessions.initialize()
     me = client.get("/api/me")
     assert me.status_code == 200
     assert me.headers["cache-control"] == "no-store"
-    assert me.json() == {"id": "alice", "roles": ["editor"]}
+    assert me.json() == {"id": "alice", "roles": ["uploader"]}
 
 
 def test_session_expiry_is_enforced_by_server(client, monkeypatch):

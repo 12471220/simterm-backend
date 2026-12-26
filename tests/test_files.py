@@ -62,7 +62,7 @@ def test_guest_and_regular_user_cannot_write(client):
     assert not files.upload_directory().exists()
 
 
-def test_only_admin_can_download_lock_or_remove_even_for_own_uploads(client):
+def test_uploader_regular_user_and_guest_cannot_download_lock_or_remove(client):
     login(client, "alice", "uploader")
     (row,) = upload(client, ("test.txt", b"one")).json()
     url = f"/api/files/{row['id']}"
@@ -80,6 +80,26 @@ def test_only_admin_can_download_lock_or_remove_even_for_own_uploads(client):
     client.post("/api/login/guest", json={})
     denied(401)
     assert [p.read_bytes() for p in files.upload_directory().iterdir()] == [b"one"]
+
+
+def test_downloader_can_only_download_unlocked_files(client):
+    login(client, "alice", "admin")
+    first, second = upload(client, ("same.txt", b"one"), ("same.txt", b"two")).json()
+    url = f"/api/files/{first['id']}"
+    locked = f"/api/files/{second['id']}"
+    assert client.put(locked + "/lock", json={"is_lock": True}).status_code == 204
+
+    login(client, "bob", "downloader")
+    assert client.get(url + "/download").content == b"one"
+    denied = client.get(locked + "/download")
+    assert denied.status_code == 403
+    assert denied.json() == {"detail": "File is locked"}
+    assert upload(client, ("new.txt", b"new")).status_code == 403
+    assert client.put(url + "/lock", json={"is_lock": True}).status_code == 403
+    assert client.put(locked + "/lock", json={"is_lock": False}).status_code == 403
+    assert client.delete(url).status_code == 403
+    assert client.get("/api/files").json() == [{**second, "is_lock": True}, first]
+    assert {p.read_bytes() for p in files.upload_directory().iterdir()} == {b"one", b"two"}
 
 
 def test_lock_download_and_admin_removal_keep_audit_history(client):
@@ -131,8 +151,8 @@ def test_lock_download_and_admin_removal_keep_audit_history(client):
 def test_role_changes_are_effective_without_relogin(client):
     login(client, "alice", "admin")
     (row,) = upload(client, ("example", b"text")).json()
-    with connection() as db:
-        db.execute("UPDATE users SET role = 'user' WHERE username = 'alice'")
+    users.change_role("alice", "admin", actor="alice", grant=False)
+    assert client.get("/api/me").json() == {"id": "alice", "roles": []}
     assert client.delete(f"/api/files/{row['id']}").status_code == 403
     assert client.get(f"/api/files/{row['id']}/download").status_code == 403
     assert client.put(f"/api/files/{row['id']}/lock", json={"is_lock": True}).status_code == 403
