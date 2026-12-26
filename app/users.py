@@ -23,6 +23,10 @@ _passwords = PasswordHash([
 _dummy_hash = _passwords.hash(token_urlsafe())
 
 
+class UsernameTaken(ValueError):
+    pass
+
+
 def initialize() -> None:
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -84,6 +88,23 @@ def roles_for(db: sqlite3.Connection, username: str) -> list[str]:
     return [row[0] for row in rows]
 
 
+def list_users() -> dict[str, list[str]]:
+    with connection() as db:
+        rows = db.execute("""
+            SELECT users.username, roles.name
+            FROM users
+            LEFT JOIN granted ON granted.username = users.username
+            LEFT JOIN roles ON roles.id = granted.role_id
+            ORDER BY users.username, roles.name
+        """)
+        accounts: dict[str, list[str]] = {}
+        for username, role in rows:
+            names = accounts.setdefault(username, [])
+            if role is not None:
+                names.append(role)
+        return accounts
+
+
 def _grant(db: sqlite3.Connection, username: str, role: str, granted_by: str | None) -> None:
     db.execute(
         "INSERT INTO granted (username, role_id, granted_at, granted_by) "
@@ -99,6 +120,8 @@ def create_user(
     username = username.strip()
     if not username or username.casefold() == "guest":
         raise ValueError("Username cannot be empty or guest.")
+    if not username.isprintable():
+        raise ValueError("Username must contain only printable characters.")
     if not password:
         raise ValueError("Password cannot be empty.")
 
@@ -115,13 +138,13 @@ def create_user(
 
     password_hash = _passwords.hash(password)
     with connection() as db:
-        try:
-            db.execute(
-                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                (username, password_hash),
-            )
-        except sqlite3.IntegrityError as exc:
-            raise ValueError("Username already exists.") from exc
+        cursor = db.execute(
+            "INSERT INTO users (username, password_hash) VALUES (?, ?) "
+            "ON CONFLICT(username) DO NOTHING",
+            (username, password_hash),
+        )
+        if cursor.rowcount == 0:
+            raise UsernameTaken("Username already exists.")
         for name in sorted(names):
             db.execute("INSERT INTO roles (name) VALUES (?) ON CONFLICT(name) DO NOTHING", (name,))
             _grant(db, username, name, None)

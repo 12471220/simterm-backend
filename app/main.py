@@ -29,6 +29,10 @@ class Credentials(BaseModel):
     password: SecretStr
 
 
+class NewUser(Credentials):
+    model_config = ConfigDict(extra="forbid")
+
+
 class Principal(BaseModel):
     id: str
     roles: list[str]
@@ -160,6 +164,28 @@ def admin_user(principal: Principal = Depends(current_user)) -> Principal:
     if "admin" not in principal.roles:
         raise HTTPException(403, "Admin permission required")
     return principal
+
+
+@app.post(
+    "/api/users",
+    status_code=201,
+    dependencies=[Depends(check_origin)],
+    responses={409: {"description": "Username already exists"}},
+)
+def add_user(account: NewUser) -> Principal:
+    username = account.username.strip()
+    try:
+        users.create_user(username, account.password.get_secret_value())
+    except users.UsernameTaken as exc:
+        raise HTTPException(409, "Username already exists.") from exc
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid username or password.") from exc
+    return Principal(id=username, roles=[])
+
+
+@app.get("/api/users", dependencies=[Depends(admin_user)])
+def list_users() -> list[Principal]:
+    return [Principal(id=name, roles=roles) for name, roles in users.list_users().items()]
 
 
 def apply_role_change(change: RoleChange, admin: Principal, *, grant: bool) -> Principal:

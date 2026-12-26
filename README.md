@@ -41,6 +41,10 @@ uv run python -m app.create_user dana --role uploader --role downloader
 
 新账号默认没有角色，登录和恢复会话都返回 `{"id":"alice","roles":[]}`。重复使用 `--role` 可以指定多个角色，重复的角色只保存一次。账号拥有各角色权限的并集。`guest` 是保留的访客身份。
 
+首个管理员通过上面的本地命令创建。所有用户（包括访客）都可在终端运行 `adduser alice`，按提示输入并确认密码。用户名去掉首尾空白后区分大小写，必须唯一。重复创建不会覆盖原账号。注册接口无需登录，创建的新账号没有初始角色，不会自动登录或切换当前会话。
+
+`listuser` 仅限管理员使用，按用户名列出所有注册账号及其角色，包含无角色账号，不包含虚拟访客。
+
 管理员可以在 SimTerm 终端执行 `grant alice downloader` 和 `revoke alice downloader`。目标账号和角色必须已存在。初始化时会补齐 `admin`、`uploader` 和 `downloader` 三个预置角色，本地建号时也可指定自定义角色。服务端每次鉴权都读取当前授权。已登录的用户可执行 `whoami` 刷新终端命令列表。
 
 ### 数据库迁移
@@ -97,6 +101,8 @@ uv run python -m app.create_user dana --role uploader --role downloader
 | POST | `/api/login/guest` | `{}` | 200，`{"id":"guest","roles":["guest"]}` |
 | GET | `/api/me` | 会话 Cookie | 200，当前身份对象 |
 | POST | `/api/logout` | 当前会话 Cookie | 204，无响应体 |
+| POST | `/api/users` | 仅含 `username`、`password` 的 JSON，无需登录 | 201，新账号的身份对象 |
+| GET | `/api/users` | 管理员会话 Cookie | 200，所有注册账号的 `{id, roles}` 数组 |
 | POST | `/api/roles/grant` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，授权后目标账号的身份对象 |
 | POST | `/api/roles/revoke` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，撤销后目标账号的身份对象 |
 | GET | `/api/files` | 无 | 200，文件元数据数组 |
@@ -124,10 +130,11 @@ uv run python -m app.create_user dana --role uploader --role downloader
 | 401 | 账号或密码错误，或受保护的接口缺少有效会话 |
 | 403 | 浏览器来源不受信任、角色权限不足，或尝试下载或删除已锁定文件 |
 | 404 | 目标账号或角色不存在，或文件不存在或已经删除 |
+| 409 | 用户名已存在 |
 | 411 | 上传请求缺少有效的 `Content-Length` |
 | 413 | 上传批次超过大小上限 |
 | 415 | 上传请求未使用 `multipart/form-data` |
-| 422 | 缺少必填字段、文件名或文件 ID 无效，或 `is_lock` 不是布尔值 |
+| 422 | 缺少必填字段、建号参数无效、文件名或文件 ID 无效，或 `is_lock` 不是布尔值 |
 
 ## 测试
 
