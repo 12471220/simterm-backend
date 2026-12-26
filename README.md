@@ -87,7 +87,7 @@ uv run python -m app.create_user dana --role uploader --role downloader
 - `upload` 支持多选。所有文件使用相同的 `files` 表单字段上传，后端记录原文件名、大小、上传人和 Unix 秒级时间戳。
 - `ls` 按 ID 倒序列出未删除文件。**文件元数据允许匿名读取**，包括 ID、文件名、大小、上传人、上传时间和锁定状态。列表不返回磁盘路径、存储键或文件内容。
 - `download "notes 1.txt"` 按原文件名下载，重名时用 `download --id 17`。后端按 ID 检查权限和锁定状态，再以附件形式返回文件。
-- `file-lock "notes 1.txt"` 锁定文件，`file-lock --unlock "notes 1.txt"` 解锁。也可以用 `--id 17` 替换文件名。重复执行同一命令不会反转锁定状态。
+- `filelock "notes 1.txt"` 锁定文件，`filelock --unlock "notes 1.txt"` 解锁。也可以用 `--id 17` 替换文件名。重复执行同一命令不会反转锁定状态。
 - `rm "notes 1.txt"` 通过前端精确匹配文件名，遇到重名需用 `rm --id 17`。后端按 ID 校验权限并删除磁盘文件，在原记录写入 `deleted_by` 和 `deleted_at`。
 
 **删除后仅保留审计记录，无法从记录恢复文件内容。** 备份或迁移时应同时保存 SQLite 数据库和上传目录。修改 `SIMTERM_UPLOAD_DIR` 只改变应用读写的位置，已有文件需要随目录迁移。

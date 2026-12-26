@@ -87,7 +87,7 @@ Startup automatically adds the `is_lock` column to older `uploaded_files` tables
 - `upload` supports multiple selections. Each file uses the same `files` form field. The backend records the original filename, size, uploader, and Unix timestamp in seconds.
 - `ls` lists undeleted files in descending ID order. **Anyone can read file metadata anonymously**, including IDs, filenames, sizes, uploaders, upload times, and lock status. The list excludes disk paths, storage keys, and file contents.
 - `download "notes 1.txt"` downloads a file by its original name. Use `download --id 17` for duplicate names. The backend checks permissions and lock status by ID before streaming the file as an attachment.
-- `file-lock "notes 1.txt"` locks a file and `file-lock --unlock "notes 1.txt"` unlocks it. You can replace the name with `--id 17`. Repeating the same command keeps the same lock state.
+- `filelock "notes 1.txt"` locks a file and `filelock --unlock "notes 1.txt"` unlocks it. You can replace the name with `--id 17`. Repeating the same command keeps the same lock state.
 - For `rm "notes 1.txt"`, the frontend looks for an exact filename match. If several files match, specify an ID with `rm --id 17`. The backend checks permissions by file ID, deletes the file from disk, and writes `deleted_by` and `deleted_at` to the original record.
 
 **Only the audit record remains after deletion. It cannot restore the file contents.** Back up or migrate the SQLite database and upload directory together. Changing `SIMTERM_UPLOAD_DIR` only changes where the application reads and writes files. Move existing files to the new directory as well.
