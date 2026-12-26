@@ -6,6 +6,7 @@ from time import time
 from argon2 import Type
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
+from pydantic import BaseModel
 
 from .database import connection
 
@@ -27,16 +28,20 @@ class UsernameTaken(ValueError):
     pass
 
 
+class UserInfo(BaseModel):
+    id: int
+    username: str
+    roles: list[str]
+
+
 def initialize() -> None:
     with connection() as db:
+        # Rebuilding the parent table must not cascade into grants, files or sessions.
+        # This setting is local to the initialization connection and precedes BEGIN.
+        existing = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+        if existing and "id" not in existing:
+            db.execute("PRAGMA foreign_keys = OFF")
         db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                username TEXT PRIMARY KEY NOT NULL,
-                password_hash TEXT NOT NULL,
-                deleted_at INTEGER
-            )
-        """)
         db.execute("""
             CREATE TABLE IF NOT EXISTS roles (
                 id INTEGER PRIMARY KEY,
@@ -62,11 +67,8 @@ def initialize() -> None:
             ],
         )
 
-        # Move legacy grants once, in the same transaction as the schema change.
-        # Dropping just the column leaves account, session and file references intact.
+        # Migrate single-role accounts before replacing the legacy table.
         columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-        if "deleted_at" not in columns:
-            db.execute("ALTER TABLE users ADD COLUMN deleted_at INTEGER")
         if "role" in columns:
             db.execute("""
                 INSERT INTO roles (name)
@@ -79,7 +81,26 @@ def initialize() -> None:
                 WHERE users.role IS NOT NULL
                 ON CONFLICT(username, role_id) DO NOTHING
             """, (int(time()),))
-            db.execute("ALTER TABLE users DROP COLUMN role")
+        if "id" not in columns:
+            db.execute("""
+                CREATE TABLE users_with_ids (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    deleted_at INTEGER
+                )
+            """)
+            if columns:
+                # Preserve existing row numbers, including accounts already retired.
+                deleted_at = "deleted_at" if "deleted_at" in columns else "NULL"
+                db.execute(
+                    "INSERT INTO users_with_ids (id, username, password_hash, deleted_at) "
+                    f"SELECT rowid, username, password_hash, {deleted_at} FROM users"
+                )
+                db.execute("DROP TABLE users")
+            db.execute("ALTER TABLE users_with_ids RENAME TO users")
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise sqlite3.IntegrityError("Invalid references after migrating user IDs")
 
 
 def roles_for(db: sqlite3.Connection, username: str) -> list[str]:
@@ -91,22 +112,27 @@ def roles_for(db: sqlite3.Connection, username: str) -> list[str]:
     return [row[0] for row in rows]
 
 
-def list_users() -> dict[str, list[str]]:
+def list_accounts() -> list[UserInfo]:
     with connection() as db:
         rows = db.execute("""
-            SELECT users.username, roles.name
+            SELECT users.id, users.username, roles.name
             FROM users
             LEFT JOIN granted ON granted.username = users.username
             LEFT JOIN roles ON roles.id = granted.role_id
             WHERE users.deleted_at IS NULL
             ORDER BY users.username, roles.name
         """)
-        accounts: dict[str, list[str]] = {}
-        for username, role in rows:
-            names = accounts.setdefault(username, [])
+        accounts: list[UserInfo] = []
+        for user_id, username, role in rows:
+            if not accounts or accounts[-1].id != user_id:
+                accounts.append(UserInfo(id=user_id, username=username, roles=[]))
             if role is not None:
-                names.append(role)
+                accounts[-1].roles.append(role)
         return accounts
+
+
+def list_users() -> dict[str, list[str]]:
+    return {account.username: account.roles for account in list_accounts()}
 
 
 def _grant(db: sqlite3.Connection, username: str, role: str, granted_by: str | None) -> None:
@@ -160,10 +186,19 @@ def _require_admin(db: sqlite3.Connection, actor: str) -> None:
         raise PermissionError("Admin permission required")
 
 
-def delete_user(username: str, *, actor: str) -> None:
+def delete_user(target: str | int, *, actor: str) -> None:
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
         _require_admin(db, actor)
+        if isinstance(target, int):
+            row = db.execute(
+                "SELECT username FROM users WHERE id = ? AND deleted_at IS NULL", (target,)
+            ).fetchone()
+            if not row:
+                raise LookupError("User not found")
+            username = row[0]
+        else:
+            username = target
         if username == actor:
             raise PermissionError("You cannot delete your own account.")
 

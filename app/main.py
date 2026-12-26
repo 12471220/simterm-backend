@@ -38,12 +38,15 @@ class Principal(BaseModel):
     roles: list[str]
 
 
-class UserTarget(BaseModel):
+class UserSelector(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    username: str | None = Field(default=None, min_length=1)
+    id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+
+
+class RoleChange(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     username: str = Field(min_length=1)
-
-
-class RoleChange(UserTarget):
     role: str = Field(min_length=1)
 
 
@@ -189,7 +192,10 @@ def add_user(account: NewUser) -> Principal:
 
 
 @app.get("/api/users", dependencies=[Depends(admin_user)])
-def list_users() -> list[Principal]:
+def list_users(details: bool = False) -> list[users.UserInfo] | list[Principal]:
+    """Set details=true to include numeric account IDs and usernames."""
+    if details:
+        return users.list_accounts()
     return [Principal(id=name, roles=roles) for name, roles in users.list_users().items()]
 
 
@@ -203,10 +209,15 @@ def list_users() -> list[Principal]:
         404: {"description": "User not found"},
     },
 )
-def delete_user(target: Annotated[UserTarget, Query()], admin: Principal = Depends(admin_user)) -> None:
-    """Revoke the account's sessions and roles. Reserve its username for file and grant history."""
+def delete_user(
+    request: Request, target: Annotated[UserSelector, Query()], admin: Principal = Depends(admin_user)
+) -> None:
+    """Supply exactly one of username or id. Revoke the account's sessions and roles."""
+    selector = target.username if target.username is not None else target.id
+    if selector is None or len(request.query_params.multi_items()) != 1:
+        raise HTTPException(422, "Specify either username or id")
     try:
-        users.delete_user(target.username, actor=admin.id)
+        users.delete_user(selector, actor=admin.id)
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
     except PermissionError as exc:

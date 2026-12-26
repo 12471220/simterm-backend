@@ -250,6 +250,43 @@ def test_deletion_between_password_check_and_session_creation(client, monkeypatc
     assert client.get("/api/me").json()["id"] == "root"
 
 
+def test_account_ids_survive_migration_and_deletion(tmp_path, monkeypatch):
+    monkeypatch.setenv("SIMTERM_DB_PATH", str(tmp_path / "legacy.sqlite3"))
+    monkeypatch.setenv("SIMTERM_UPLOAD_DIR", str(tmp_path / "uploads"))
+    with connection() as db:
+        db.execute("CREATE TABLE users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, deleted_at INTEGER)")
+        db.execute("INSERT INTO users VALUES ('z', 'legacy', NULL), ('old', '', 123)")
+    with TestClient(app) as client:
+        users.create_user("root", "test pass", roles=["uploader", "admin"])
+        users.create_user("1", "test pass")
+        url = "/api/users?details=true"
+        assert client.get(url).status_code == 401
+        assert client.delete("/api/users?id=1").status_code == 401
+        client.post("/api/login", json={"username": "1", "password": "test pass"})
+        assert client.get(url).status_code == 403
+        assert client.delete("/api/users?id=1").status_code == 403
+        client.post("/api/login", json={"username": "root", "password": "test pass"})
+        expected = [
+            {"id": 4, "username": "1", "roles": []},
+            {"id": 3, "username": "root", "roles": ["admin", "uploader"]},
+            {"id": 1, "username": "z", "roles": []},
+        ]
+        assert client.get(url).json() == expected
+        for query in ["id=0", "id=-1", "id=abc", "id=9223372036854775808", "id=1&username=1", "id=4&id=1"]:
+            assert client.delete(f"/api/users?{query}").status_code == 422
+        assert client.delete("/api/users?id=3").status_code == 403
+        assert client.delete("/api/users?id=2").status_code == 404
+        assert client.delete("/api/users?id=1").status_code == 204
+        assert client.delete("/api/users?id=1").status_code == 404
+        users.initialize()
+        assert client.get(url).json() == expected[:2]
+        assert client.delete("/api/users?username=1").status_code == 204
+        users.create_user("alice", "test pass")
+        assert client.get(url).json() == [
+            {"id": 5, "username": "alice", "roles": []}, expected[1],
+        ]
+
+
 def test_user_management_schema(client):
     schema = client.get("/openapi.json").json()
     routes = schema["paths"]["/api/users"]
@@ -258,7 +295,7 @@ def test_user_management_schema(client):
     deletion = routes["delete"]
     assert {"204", "401", "403", "404", "422"} <= deletion["responses"].keys()
     assert [(p["name"], p["in"], p["required"]) for p in deletion["parameters"]] == [
-        ("username", "query", True)
+        ("username", "query", False), ("id", "query", False)
     ]
     account = schema["components"]["schemas"]["NewUser"]
     assert account["properties"]["password"]["writeOnly"] is True

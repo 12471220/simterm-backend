@@ -43,7 +43,7 @@ uv run python -m app.create_user dana --role uploader --role downloader
 
 首个管理员通过上面的本地命令创建。所有用户（包括访客）都可在终端运行 `useradd alice`，按提示输入并确认密码。用户名去掉首尾空白后区分大小写，必须唯一。重复创建不会覆盖原账号。注册接口无需登录，创建的新账号没有初始角色，不会自动登录或切换当前会话。
 
-`userlist` 仅限管理员使用，按用户名列出所有未删除的账号及其角色，包含无角色账号，不包含虚拟访客。
+`userlist` 仅限管理员使用，按用户名排序，显示未删除账号的 `ID`、`USERNAME` 和 `ROLES`。管理员可用 `userdel --id 17` 按固定账号 ID 删除账号。`userdel 17` 按用户名匹配。
 
 管理员可用 `userdel alice` 或 `userdel "Alice Chen"` 删除其他账号。服务端在同一事务中清除密码哈希、移除该账号的角色授权并撤销全部会话。原用户名保留，无法重新注册。该账号上传的文件、文件删除记录和对其他账号的授权记录均保留。管理员不能删除自己的账号。
 
@@ -53,7 +53,7 @@ uv run python -m app.create_user dana --role uploader --role downloader
 
 启动服务或运行建号命令时，后端自动把旧的 `users.role` 迁移到 `roles` 和 `granted` 表，再移除旧列。已有的 `user` 和自定义角色会保留。原来没有角色列的账号保持无角色。
 
-初始化时会为已有账号补上 `users.deleted_at` 列。有效账号的值为空，删除时写入 Unix 秒级时间戳。
+初始化时将旧账号的 SQLite 行号迁移为固定的 `users.id`，新账号自动分配递增的 ID。用户名保持唯一，已有会话、角色和文件仍按用户名关联。`users.deleted_at` 对有效账号为空，删除时写入 Unix 秒级时间戳。
 
 `roles` 存储角色名称和说明。`granted` 每行记录一次有效授权，联合主键为 `(username, role_id)`。`granted_at` 记录授权或迁移时的 Unix 秒数，`granted_by` 来自管理员会话，建号和迁移时为空。撤销时只删除对应的授权行。
 
@@ -107,7 +107,8 @@ uv run python -m app.create_user dana --role uploader --role downloader
 | POST | `/api/logout` | 当前会话 Cookie | 204，无响应体 |
 | POST | `/api/users` | 仅含 `username`、`password` 的 JSON，无需登录 | 201，新账号的身份对象 |
 | GET | `/api/users` | 管理员会话 Cookie | 200，所有未删除账号的 `{id, roles}` 数组 |
-| DELETE | `/api/users?username=alice` | 管理员会话 Cookie 和必填查询参数 `username` | 204，无响应体 |
+| GET | `/api/users?details=true` | 管理员会话 Cookie | 200，未删除账号的 `{id, username, roles}` 数组，`id` 为数字 |
+| DELETE | `/api/users?username=alice` 或 `/api/users?id=17` | 管理员会话 Cookie，查询参数 `username` 和 `id` 必须且只能指定一项 | 204，无响应体 |
 | POST | `/api/roles/grant` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，授权后目标账号的身份对象 |
 | POST | `/api/roles/revoke` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，撤销后目标账号的身份对象 |
 | GET | `/api/files` | 无 | 200，文件元数据数组 |

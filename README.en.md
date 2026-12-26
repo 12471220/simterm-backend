@@ -43,7 +43,7 @@ New accounts have no roles by default. Login and session recovery both return `{
 
 Create the first admin locally as shown above. Anyone, including a guest, can run `useradd alice` in the terminal and enter the password twice when prompted. Usernames are unique and case-sensitive after trimming surrounding whitespace. Duplicate requests leave the existing account intact. Registration requires no login and creates an account with no roles. It does not sign in the new account or change the current session.
 
-Only admins can use `userlist`. It lists all active accounts and their roles in username order, including accounts with no roles. The virtual guest is excluded.
+Only admins can use `userlist`. It shows `ID`, `USERNAME` and `ROLES` for active accounts in username order. `userdel --id 17` targets account ID 17. `userdel 17` targets the username `17`.
 
 Admins can run `userdel alice` or `userdel "Alice Chen"` to delete another account. A single transaction clears its password hash, removes its roles and revokes all its sessions. The username stays reserved. Uploaded files, file deletion records and grants made to other accounts remain intact. Admins cannot delete their own accounts.
 
@@ -53,7 +53,7 @@ Admins can run `grant alice downloader` and `revoke alice downloader` in SimTerm
 
 On startup or local account creation, the backend migrates existing `users.role` values into `roles` and `granted` before removing the old column. Existing `user` and custom roles are preserved. Accounts from schemas without a role column keep an empty role list.
 
-Initialization adds `users.deleted_at` to existing databases. It remains null for active accounts and records the deletion time in Unix seconds for deleted accounts.
+Initialization copies existing SQLite row IDs into the permanent `users.id` column. New accounts receive increasing IDs. Usernames stay unique and link existing sessions, grants and files to accounts. `users.deleted_at` remains null for active accounts and records deletion time in Unix seconds.
 
 `roles` stores role names and descriptions. Each row in `granted` represents one active assignment with the composite primary key `(username, role_id)`. The `granted_at` timestamp records the grant or migration time in Unix seconds. The admin session supplies `granted_by`, which is null for local account creation and migration. Revocation removes only the corresponding assignment.
 
@@ -107,7 +107,8 @@ Startup automatically adds the `is_lock` column to older `uploaded_files` tables
 | POST | `/api/logout` | Current session cookie | 204, no body |
 | POST | `/api/users` | JSON containing only `username` and `password`. No login required | 201, new account identity |
 | GET | `/api/users` | Admin session cookie | 200, array of `{id, roles}` objects for active accounts |
-| DELETE | `/api/users?username=alice` | Admin session cookie and required `username` query parameter | 204, no body |
+| GET | `/api/users?details=true` | Admin session cookie | 200, active accounts as `{id, username, roles}` with numeric IDs |
+| DELETE | `/api/users?username=alice` or `/api/users?id=17` | Admin session cookie and exactly one query parameter, `username` or `id` | 204, no body |
 | POST | `/api/roles/grant` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after the grant |
 | POST | `/api/roles/revoke` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after revocation |
 | GET | `/api/files` | None | 200, array of file metadata objects |
