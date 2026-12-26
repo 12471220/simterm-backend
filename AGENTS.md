@@ -1,6 +1,6 @@
 # SimTerm 后端开发约定
 
-本文适用于 `simterm_backend/`。在仓库根目录使用 uv 运行 Python 命令。前端 `../simterm/` 是独立的 Git 仓库，涉及接口变更时对照其 `src/api/` 和 `src/lib/terminal/types.ts`。
+本文适用于 `simterm_backend/`。在仓库根目录使用 uv 运行 Python 命令。前端 `../simterm/` 是独立的 Git 仓库，涉及接口变更时对照其 `src/api/`、`src/lib/auth/types.ts` 和 `src/lib/files/types.ts`。
 
 ## 开发入口
 
