@@ -1,5 +1,7 @@
 import sqlite3
 import sys
+from hashlib import sha256
+from time import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,8 +31,15 @@ def test_single_role_migration_preserves_sessions_files_and_custom_roles():
         )
     sessions.initialize()
     files.initialize()
-    token = sessions.create("bob", None)
+    token = "legacy-session"
     with connection() as db:
+        # Seed a session from before the users table had a deleted_at column.
+        now = int(time())
+        db.execute(
+            "INSERT INTO sessions (session_id_hash, username, created_at, expires_at) "
+            "VALUES (?, 'bob', ?, ?)",
+            (sha256(token.encode()).hexdigest(), now, now + sessions.MAX_AGE),
+        )
         db.execute("""
             INSERT INTO uploaded_files
                 (name, storage_key, size, uploaded_by, uploaded_at, deleted_by, deleted_at)
@@ -41,7 +50,9 @@ def test_single_role_migration_preserves_sessions_files_and_custom_roles():
     users.initialize()
     assert sessions.lookup(token) == ("bob", ["admin"])
     with connection() as db:
-        assert [r[1] for r in db.execute("PRAGMA table_info(users)")] == ["username", "password_hash"]
+        assert [r[1] for r in db.execute("PRAGMA table_info(users)")] == [
+            "username", "password_hash", "deleted_at"
+        ]
         assert db.execute("SELECT DISTINCT password_hash FROM users").fetchall() == [("original-hash",)]
         assert users.roles_for(db, "alice") == ["user"]
         assert users.roles_for(db, "carol") == users.roles_for(db, "dan") == ["editor"]

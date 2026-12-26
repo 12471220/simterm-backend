@@ -33,7 +33,8 @@ def initialize() -> None:
         db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY NOT NULL,
-                password_hash TEXT NOT NULL
+                password_hash TEXT NOT NULL,
+                deleted_at INTEGER
             )
         """)
         db.execute("""
@@ -64,6 +65,8 @@ def initialize() -> None:
         # Move legacy grants once, in the same transaction as the schema change.
         # Dropping just the column leaves account, session and file references intact.
         columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
+        if "deleted_at" not in columns:
+            db.execute("ALTER TABLE users ADD COLUMN deleted_at INTEGER")
         if "role" in columns:
             db.execute("""
                 INSERT INTO roles (name)
@@ -95,6 +98,7 @@ def list_users() -> dict[str, list[str]]:
             FROM users
             LEFT JOIN granted ON granted.username = users.username
             LEFT JOIN roles ON roles.id = granted.role_id
+            WHERE users.deleted_at IS NULL
             ORDER BY users.username, roles.name
         """)
         accounts: dict[str, list[str]] = {}
@@ -150,13 +154,38 @@ def create_user(
             _grant(db, username, name, None)
 
 
+def _require_admin(db: sqlite3.Connection, actor: str) -> None:
+    # Check under the write lock as another admin may have revoked this grant.
+    if "admin" not in roles_for(db, actor):
+        raise PermissionError("Admin permission required")
+
+
+def delete_user(username: str, *, actor: str) -> None:
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        _require_admin(db, actor)
+        if username == actor:
+            raise PermissionError("You cannot delete your own account.")
+
+        # File and grant history reference usernames. Retire the name and erase credentials.
+        result = db.execute(
+            "UPDATE users SET password_hash = '', deleted_at = ? "
+            "WHERE username = ? AND deleted_at IS NULL",
+            (int(time()), username),
+        )
+        if not result.rowcount:
+            raise LookupError("User not found")
+        db.execute("DELETE FROM granted WHERE username = ?", (username,))
+        db.execute("DELETE FROM sessions WHERE username = ?", (username,))
+
+
 def change_role(username: str, role: str, *, actor: str, grant: bool) -> list[str]:
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
-        # Check under the write lock as another admin may have revoked this grant.
-        if "admin" not in roles_for(db, actor):
-            raise PermissionError("Admin permission required")
-        if not db.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+        _require_admin(db, actor)
+        if not db.execute(
+            "SELECT 1 FROM users WHERE username = ? AND deleted_at IS NULL", (username,)
+        ).fetchone():
             raise LookupError("User not found")
         if not db.execute("SELECT 1 FROM roles WHERE name = ?", (role,)).fetchone():
             raise LookupError("Role not found")
@@ -175,7 +204,7 @@ def authenticate(username: str, password: str) -> list[str] | None:
     """An empty role list is a valid login. Only None indicates invalid credentials."""
     with connection() as db:
         row = db.execute(
-            "SELECT password_hash FROM users WHERE username = ?", (username,)
+            "SELECT password_hash FROM users WHERE username = ? AND deleted_at IS NULL", (username,)
         ).fetchone()
 
         # Do the same password verification work for unknown users.

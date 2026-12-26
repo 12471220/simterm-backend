@@ -41,15 +41,19 @@ uv run python -m app.create_user dana --role uploader --role downloader
 
 新账号默认没有角色，登录和恢复会话都返回 `{"id":"alice","roles":[]}`。重复使用 `--role` 可以指定多个角色，重复的角色只保存一次。账号拥有各角色权限的并集。`guest` 是保留的访客身份。
 
-首个管理员通过上面的本地命令创建。所有用户（包括访客）都可在终端运行 `adduser alice`，按提示输入并确认密码。用户名去掉首尾空白后区分大小写，必须唯一。重复创建不会覆盖原账号。注册接口无需登录，创建的新账号没有初始角色，不会自动登录或切换当前会话。
+首个管理员通过上面的本地命令创建。所有用户（包括访客）都可在终端运行 `useradd alice`，按提示输入并确认密码。用户名去掉首尾空白后区分大小写，必须唯一。重复创建不会覆盖原账号。注册接口无需登录，创建的新账号没有初始角色，不会自动登录或切换当前会话。
 
-`listuser` 仅限管理员使用，按用户名列出所有注册账号及其角色，包含无角色账号，不包含虚拟访客。
+`userlist` 仅限管理员使用，按用户名列出所有未删除的账号及其角色，包含无角色账号，不包含虚拟访客。
+
+管理员可用 `userdel alice` 或 `userdel "Alice Chen"` 删除其他账号。服务端在同一事务中清除密码哈希、移除该账号的角色授权并撤销全部会话。原用户名保留，无法重新注册。该账号上传的文件、文件删除记录和对其他账号的授权记录均保留。管理员不能删除自己的账号。
 
 管理员可以在 SimTerm 终端执行 `grant alice downloader` 和 `revoke alice downloader`。目标账号和角色必须已存在。初始化时会补齐 `admin`、`uploader` 和 `downloader` 三个预置角色，本地建号时也可指定自定义角色。服务端每次鉴权都读取当前授权。已登录的用户可执行 `whoami` 刷新终端命令列表。
 
 ### 数据库迁移
 
 启动服务或运行建号命令时，后端自动把旧的 `users.role` 迁移到 `roles` 和 `granted` 表，再移除旧列。已有的 `user` 和自定义角色会保留。原来没有角色列的账号保持无角色。
+
+初始化时会为已有账号补上 `users.deleted_at` 列。有效账号的值为空，删除时写入 Unix 秒级时间戳。
 
 `roles` 存储角色名称和说明。`granted` 每行记录一次有效授权，联合主键为 `(username, role_id)`。`granted_at` 记录授权或迁移时的 Unix 秒数，`granted_by` 来自管理员会话，建号和迁移时为空。撤销时只删除对应的授权行。
 
@@ -102,7 +106,8 @@ uv run python -m app.create_user dana --role uploader --role downloader
 | GET | `/api/me` | 会话 Cookie | 200，当前身份对象 |
 | POST | `/api/logout` | 当前会话 Cookie | 204，无响应体 |
 | POST | `/api/users` | 仅含 `username`、`password` 的 JSON，无需登录 | 201，新账号的身份对象 |
-| GET | `/api/users` | 管理员会话 Cookie | 200，所有注册账号的 `{id, roles}` 数组 |
+| GET | `/api/users` | 管理员会话 Cookie | 200，所有未删除账号的 `{id, roles}` 数组 |
+| DELETE | `/api/users?username=alice` | 管理员会话 Cookie 和必填查询参数 `username` | 204，无响应体 |
 | POST | `/api/roles/grant` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，授权后目标账号的身份对象 |
 | POST | `/api/roles/revoke` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，撤销后目标账号的身份对象 |
 | GET | `/api/files` | 无 | 200，文件元数据数组 |
@@ -128,9 +133,9 @@ uv run python -m app.create_user dana --role uploader --role downloader
 | --- | --- |
 | 400 | 文件数超限，或表单中包含普通文本字段 |
 | 401 | 账号或密码错误，或受保护的接口缺少有效会话 |
-| 403 | 浏览器来源不受信任、角色权限不足，或尝试下载或删除已锁定文件 |
+| 403 | 浏览器来源不受信任、角色权限不足、尝试删除自己的账号，或尝试下载或删除已锁定文件 |
 | 404 | 目标账号或角色不存在，或文件不存在或已经删除 |
-| 409 | 用户名已存在 |
+| 409 | 用户名已存在或由已删除账号保留 |
 | 411 | 上传请求缺少有效的 `Content-Length` |
 | 413 | 上传批次超过大小上限 |
 | 415 | 上传请求未使用 `multipart/form-data` |

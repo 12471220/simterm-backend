@@ -41,15 +41,19 @@ uv run python -m app.create_user dana --role uploader --role downloader
 
 New accounts have no roles by default. Login and session recovery both return `{"id":"alice","roles":[]}` for such an account. Repeat `--role` to assign multiple roles. Duplicate entries count once. Accounts get the combined permissions of all their roles. The identity `guest` is reserved for visitors.
 
-Create the first admin locally as shown above. Anyone, including a guest, can run `adduser alice` in the terminal and enter the password twice when prompted. Usernames are unique and case-sensitive after trimming surrounding whitespace. Duplicate requests leave the existing account intact. Registration requires no login and creates an account with no roles. It does not sign in the new account or change the current session.
+Create the first admin locally as shown above. Anyone, including a guest, can run `useradd alice` in the terminal and enter the password twice when prompted. Usernames are unique and case-sensitive after trimming surrounding whitespace. Duplicate requests leave the existing account intact. Registration requires no login and creates an account with no roles. It does not sign in the new account or change the current session.
 
-Only admins can use `listuser`. It lists all registered accounts and their roles in username order, including accounts with no roles. The virtual guest is excluded.
+Only admins can use `userlist`. It lists all active accounts and their roles in username order, including accounts with no roles. The virtual guest is excluded.
+
+Admins can run `userdel alice` or `userdel "Alice Chen"` to delete another account. A single transaction clears its password hash, removes its roles and revokes all its sessions. The username stays reserved. Uploaded files, file deletion records and grants made to other accounts remain intact. Admins cannot delete their own accounts.
 
 Admins can run `grant alice downloader` and `revoke alice downloader` in SimTerm. The account and role must already exist. Initialization adds any missing built-in roles (`admin`, `uploader`, and `downloader`). Local account creation can also define custom roles. The server reads current grants for every protected request. Signed-in users can run `whoami` to refresh the terminal command list.
 
 ### Database migration
 
 On startup or local account creation, the backend migrates existing `users.role` values into `roles` and `granted` before removing the old column. Existing `user` and custom roles are preserved. Accounts from schemas without a role column keep an empty role list.
+
+Initialization adds `users.deleted_at` to existing databases. It remains null for active accounts and records the deletion time in Unix seconds for deleted accounts.
 
 `roles` stores role names and descriptions. Each row in `granted` represents one active assignment with the composite primary key `(username, role_id)`. The `granted_at` timestamp records the grant or migration time in Unix seconds. The admin session supplies `granted_by`, which is null for local account creation and migration. Revocation removes only the corresponding assignment.
 
@@ -102,7 +106,8 @@ Startup automatically adds the `is_lock` column to older `uploaded_files` tables
 | GET | `/api/me` | Session cookie | 200, current identity object |
 | POST | `/api/logout` | Current session cookie | 204, no body |
 | POST | `/api/users` | JSON containing only `username` and `password`. No login required | 201, new account identity |
-| GET | `/api/users` | Admin session cookie | 200, array of `{id, roles}` objects for all registered accounts |
+| GET | `/api/users` | Admin session cookie | 200, array of `{id, roles}` objects for active accounts |
+| DELETE | `/api/users?username=alice` | Admin session cookie and required `username` query parameter | 204, no body |
 | POST | `/api/roles/grant` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after the grant |
 | POST | `/api/roles/revoke` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after revocation |
 | GET | `/api/files` | None | 200, array of file metadata objects |
@@ -128,9 +133,9 @@ Example metadata for one file
 | --- | --- |
 | 400 | Too many files or plain text fields in the form |
 | 401 | Invalid username or password, or no valid session for a protected endpoint |
-| 403 | Untrusted browser origin, insufficient permissions, or an attempt to download or delete a locked file |
+| 403 | Untrusted browser origin, insufficient permissions, an attempt to delete your own account, or an attempt to download or delete a locked file |
 | 404 | Unknown account or role, or a missing or deleted file |
-| 409 | Username already exists |
+| 409 | Username is in use or reserved by a deleted account |
 | 411 | Upload request lacks a valid `Content-Length` |
 | 413 | Upload batch exceeds the size limit |
 | 415 | Upload request does not use `multipart/form-data` |

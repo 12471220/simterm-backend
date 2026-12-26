@@ -4,7 +4,8 @@ from contextlib import closing
 import pytest
 from fastapi.testclient import TestClient
 
-from app import users
+from app import sessions, users
+from app.database import connection
 from app.main import app
 
 
@@ -118,7 +119,7 @@ def test_admin_creates_unique_roleless_user_without_switching_sessions(client):
 
 
 @pytest.mark.parametrize("name, roles", [("guest", []), ("alice", []), ("bob", ["uploader", "downloader"])])
-def test_everyone_can_register_but_only_admins_can_list_users(client, name, roles):
+def test_everyone_can_register_but_only_admins_can_list_or_delete_users(client, name, roles):
     if name == "guest":
         client.post("/api/login/guest", json={})
     else:
@@ -130,7 +131,9 @@ def test_everyone_can_register_but_only_admins_can_list_users(client, name, role
     assert response.status_code == 201
     assert response.json() == {"id": "new", "roles": []}
     assert "set-cookie" not in response.headers
-    assert client.get("/api/users").status_code == (401 if name == "guest" else 403)
+    denied = 401 if name == "guest" else 403
+    assert client.get("/api/users").status_code == denied
+    assert client.delete("/api/users", params={"username": "new"}).status_code == denied
     if name == "guest":
         assert client.get("/api/me").status_code == 401
     else:
@@ -153,11 +156,110 @@ def test_public_registration_validates_origin_and_rejects_role_injection(client)
     assert users.list_users() == {}
 
 
+def test_user_deletion_checks_origin_actor_and_target(client):
+    users.create_user("root", "test pass", role="admin")
+    users.create_user("alice", "test pass")
+    client.post("/api/login", json={"username": "root", "password": "test pass"})
+    target = {"username": "alice"}
+    headers = {"Origin": "https://untrusted.example"}
+    assert client.delete("/api/users", params=target, headers=headers).status_code == 403
+    assert client.delete("/api/users", params={"username": " root "}).status_code == 403
+    for invalid in [{}, {"username": " "}, {**target, "actor": "root"}]:
+        assert client.delete("/api/users", params=invalid).status_code == 422
+    for name in ["guest", "Alice", "missing"]:
+        assert client.delete("/api/users", params={"username": name}).status_code == 404
+    with pytest.raises(PermissionError):
+        users.delete_user("root", actor="alice")
+    assert users.list_users() == {"alice": [], "root": ["admin"]}
+    assert client.delete("/api/users", params=target).status_code == 204
+    assert users.list_users() == {"root": ["admin"]}
+
+
+def test_user_deletion_revokes_all_sessions_and_preserves_file_history(client):
+    name = "Alice 陈/+&?"
+    account = {"username": name, "password": "test pass"}
+    users.create_user("root", "test pass", role="admin")
+    users.create_user(**account, roles=["admin", "uploader"])
+    client.post("/api/login", json={"username": "root", "password": "test pass"})
+    with TestClient(app) as member, TestClient(app) as second:
+        for browser in [member, second]:
+            assert browser.post("/api/login", json=account).status_code == 200
+        uploaded = member.post("/api/files", files=[
+            ("files", ("keep.txt", b"kept")), ("files", ("old.txt", b"removed")),
+        ])
+        keep, old = uploaded.json()
+        assert member.delete(f"/api/files/{old['id']}").status_code == 204
+        response = client.delete("/api/users", params={"username": f"  {name}  "})
+        assert response.status_code == 204 and not response.content
+        users.initialize()
+        assert member.get("/api/me").status_code == second.get("/api/me").status_code == 401
+        assert member.post("/api/login", json=account).status_code == 401
+        assert client.post("/api/users", json=account).status_code == 409
+        assert client.delete("/api/users", params={"username": name}).status_code == 404
+        for action in ["grant", "revoke"]:
+            request = {"username": name, "role": "admin"}
+            assert client.post(f"/api/roles/{action}", json=request).status_code == 404
+        assert client.get("/api/users").json() == [{"id": "root", "roles": ["admin"]}]
+        assert client.get("/api/files").json() == [keep]
+        assert client.get(f"/api/files/{keep['id']}/download").content == b"kept"
+
+    with connection() as db:
+        assert db.execute(
+            "SELECT password_hash, deleted_at > 0 FROM users WHERE username = ?", (name,)
+        ).fetchone() == ("", 1)
+        assert users.roles_for(db, name) == []
+        assert db.execute("SELECT username FROM sessions").fetchall() == [("root",)]
+        assert db.execute(
+            "SELECT uploaded_by, deleted_by FROM uploaded_files ORDER BY id"
+        ).fetchall() == [(name, None), (name, name)]
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+def test_failed_session_revocation_rolls_back_account_deletion(client):
+    users.create_user("root", "test pass", role="admin")
+    account = {"username": "alice", "password": "test pass"}
+    users.create_user(**account, role="uploader")
+    client.post("/api/login", json=account)
+    with connection() as db:
+        db.execute("""
+            CREATE TRIGGER fail_revoke BEFORE DELETE ON sessions
+            BEGIN
+                SELECT RAISE(ABORT, 'failed revocation');
+            END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="failed revocation"):
+        users.delete_user("alice", actor="root")
+    assert client.get("/api/me").json() == {"id": "alice", "roles": ["uploader"]}
+    assert users.authenticate(**account) == ["uploader"]
+
+
+def test_deletion_between_password_check_and_session_creation(client, monkeypatch):
+    users.create_user("root", "test pass", role="admin")
+    users.create_user("alice", "test pass")
+    client.post("/api/login", json={"username": "root", "password": "test pass"})
+    create_session = sessions.create
+
+    def delete_before_create(username, previous):
+        users.delete_user(username, actor="root")
+        return create_session(username, previous)
+
+    monkeypatch.setattr(sessions, "create", delete_before_create)
+    result = client.post("/api/login", json={"username": "alice", "password": "test pass"})
+    assert result.status_code == 401
+    assert "set-cookie" not in result.headers
+    assert client.get("/api/me").json()["id"] == "root"
+
+
 def test_user_management_schema(client):
     schema = client.get("/openapi.json").json()
     routes = schema["paths"]["/api/users"]
     assert "200" in routes["get"]["responses"]
     assert {"201", "409", "422"} <= routes["post"]["responses"].keys()
+    deletion = routes["delete"]
+    assert {"204", "401", "403", "404", "422"} <= deletion["responses"].keys()
+    assert [(p["name"], p["in"], p["required"]) for p in deletion["parameters"]] == [
+        ("username", "query", True)
+    ]
     account = schema["components"]["schemas"]["NewUser"]
     assert account["properties"]["password"]["writeOnly"] is True
     assert set(account["required"]) == {"username", "password"}

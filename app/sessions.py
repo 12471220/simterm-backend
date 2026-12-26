@@ -26,18 +26,21 @@ def initialize() -> None:
         db.execute("DELETE FROM sessions WHERE expires_at <= ?", (int(time()),))
 
 
-def create(username: str, previous: str | None) -> str:
+def create(username: str, previous: str | None) -> str | None:
     token = token_urlsafe(32)
     now = int(time())
     with connection() as db:
+        # An admin can delete the account while its password is being verified.
+        result = db.execute(
+            "INSERT INTO sessions (session_id_hash, username, created_at, expires_at) "
+            "SELECT ?, username, ?, ? FROM users WHERE username = ? AND deleted_at IS NULL",
+            (_digest(token), now, now + MAX_AGE, username),
+        )
+        if not result.rowcount:
+            return None
         db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
         if previous:
             db.execute("DELETE FROM sessions WHERE session_id_hash = ?", (_digest(previous),))
-        db.execute(
-            "INSERT INTO sessions (session_id_hash, username, created_at, expires_at) "
-            "VALUES (?, ?, ?, ?)",
-            (_digest(token), username, now, now + MAX_AGE),
-        )
     return token
 
 
@@ -50,6 +53,7 @@ def lookup(token: str | None) -> tuple[str, list[str]] | None:
             SELECT users.username
             FROM sessions JOIN users USING (username)
             WHERE sessions.session_id_hash = ? AND sessions.expires_at > ?
+              AND users.deleted_at IS NULL
             """,
             (_digest(token), int(time())),
         ).fetchone()

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated, BinaryIO
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -38,9 +38,12 @@ class Principal(BaseModel):
     roles: list[str]
 
 
-class RoleChange(BaseModel):
+class UserTarget(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     username: str = Field(min_length=1)
+
+
+class RoleChange(UserTarget):
     role: str = Field(min_length=1)
 
 
@@ -116,6 +119,8 @@ def login(credentials: Credentials, request: Request, response: Response) -> Pri
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Login incorrect")
 
     token = sessions.create(username, request.cookies.get(COOKIE_NAME))
+    if token is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Login incorrect")
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
         COOKIE_NAME,
@@ -186,6 +191,26 @@ def add_user(account: NewUser) -> Principal:
 @app.get("/api/users", dependencies=[Depends(admin_user)])
 def list_users() -> list[Principal]:
     return [Principal(id=name, roles=roles) for name, roles in users.list_users().items()]
+
+
+@app.delete(
+    "/api/users",
+    status_code=204,
+    dependencies=[Depends(check_origin)],
+    responses={
+        401: {"description": "Not logged in"},
+        403: {"description": "Untrusted origin, missing admin role, or own account"},
+        404: {"description": "User not found"},
+    },
+)
+def delete_user(target: Annotated[UserTarget, Query()], admin: Principal = Depends(admin_user)) -> None:
+    """Revoke the account's sessions and roles. Reserve its username for file and grant history."""
+    try:
+        users.delete_user(target.username, actor=admin.id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
 
 
 def apply_role_change(change: RoleChange, admin: Principal, *, grant: bool) -> Principal:
