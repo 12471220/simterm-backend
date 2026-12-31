@@ -95,6 +95,18 @@ def test_cannot_replace_existing_user_or_register_guest(client):
     assert users.authenticate("alice", "original") == []
 
 
+def test_admin_lists_live_roles_by_id(client):
+    users.create_user("root", "original", roles=["admin"])
+    client.post("/api/login", json={"username": "root", "password": "original"})
+    with connection() as db:
+        db.execute("INSERT INTO roles VALUES (?, ?, ?)", (42, "auditor", "Read reports"))
+    roles = client.get("/api/roles").json()
+    assert [role["id"] for role in roles] == sorted(role["id"] for role in roles)
+    assert roles[-1] == {"id": 42, "name": "auditor", "description": "Read reports"}
+    assert any(role["name"] == "admin" for role in roles)
+    assert "get" in client.get("/openapi.json").json()["paths"]["/api/roles"]
+
+
 def test_admin_creates_unique_roleless_user_without_switching_sessions(client):
     users.create_user("root", "original", roles=["uploader", "admin"])
     client.post("/api/login", json={"username": "root", "password": "original"})
@@ -132,6 +144,7 @@ def test_everyone_can_register_but_only_admins_can_list_or_delete_users(client, 
     assert response.json() == {"id": "new", "roles": []}
     assert "set-cookie" not in response.headers
     denied = 401 if name == "guest" else 403
+    assert client.get("/api/roles").status_code == denied
     assert client.get("/api/users").status_code == denied
     assert client.delete("/api/users", params={"username": "new"}).status_code == denied
     if name == "guest":

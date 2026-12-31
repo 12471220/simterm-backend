@@ -288,6 +288,12 @@ def apply_role_change(change: RoleChange, admin: Principal, *, grant: bool) -> P
     return Principal(id=change.username, roles=roles)
 
 
+@app.get("/api/roles", dependencies=[Depends(admin_user)])
+def list_roles() -> list[users.RoleInfo]:
+    """List all roles by ID, including roles with no members."""
+    return users.list_roles()
+
+
 @app.post("/api/roles/grant", dependencies=[Depends(check_origin)])
 def grant_role(change: RoleChange, admin: Principal = Depends(admin_user)) -> Principal:
     return apply_role_change(change, admin, grant=True)

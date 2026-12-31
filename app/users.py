@@ -28,6 +28,12 @@ class UsernameTaken(ValueError):
     pass
 
 
+class RoleInfo(BaseModel):
+    id: int
+    name: str
+    description: str
+
+
 class UserInfo(BaseModel):
     id: int
     username: str
@@ -114,6 +120,12 @@ def roles_for(db: sqlite3.Connection, username: str) -> list[str]:
         (username,),
     )
     return [row[0] for row in rows]
+
+
+def list_roles() -> list[RoleInfo]:
+    with connection() as db:
+        rows = db.execute("SELECT id, name, description FROM roles ORDER BY id")
+        return [RoleInfo(id=id_, name=name, description=description) for id_, name, description in rows]
 
 
 def list_accounts() -> list[UserInfo]:
