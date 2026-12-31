@@ -1,7 +1,7 @@
 from argparse import ArgumentParser
 from getpass import getpass
 
-from . import users
+from . import database, users
 
 
 def main() -> None:
@@ -16,7 +16,7 @@ def main() -> None:
     if password != getpass("Confirm password: "):
         parser.error("Passwords do not match.")
 
-    users.initialize()
+    database.initialize()
     try:
         users.create_user(args.username, password, roles=args.role)
     except ValueError as exc:

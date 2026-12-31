@@ -3,7 +3,7 @@ from secrets import token_urlsafe
 from time import time
 from typing import NamedTuple
 
-from . import users
+from . import database, users
 from .database import connection
 
 MAX_AGE = 7 * 24 * 60 * 60
@@ -24,24 +24,14 @@ def _digest(token: str) -> str:
     return sha256(token.encode()).hexdigest()
 
 
-def initialize() -> None:
+def prune_expired() -> None:
     with connection() as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS sessions (
-                session_id_hash TEXT PRIMARY KEY NOT NULL,
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                created_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
-            )
-        """)
-        columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
-        if "previous_login_at" not in columns:
-            db.execute("ALTER TABLE sessions ADD COLUMN previous_login_at INTEGER")
-        if "previous_login_ip" not in columns:
-            db.execute("ALTER TABLE sessions ADD COLUMN previous_login_ip TEXT")
-        db.execute("CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at)")
         db.execute("DELETE FROM sessions WHERE expires_at <= ?", (int(time()),))
+
+
+def initialize() -> None:
+    database.initialize()
+    prune_expired()
 
 
 def create(username: str, previous: str | None, ip: str | None) -> tuple[str, PreviousLogin] | None:

@@ -6,7 +6,7 @@ from time import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app import create_user, files, sessions, users
+from app import create_user, sessions, users
 from app.database import connection
 from app.main import app
 
@@ -29,8 +29,19 @@ def test_single_role_migration_preserves_sessions_files_and_custom_roles():
             "INSERT INTO users VALUES (?, 'original-hash', ?)",
             [("alice", "user"), ("bob", "admin"), ("carol", "editor"), ("dan", "editor")],
         )
-    sessions.initialize()
-    files.initialize()
+        db.execute("""
+            CREATE TABLE sessions (
+                session_id_hash TEXT PRIMARY KEY, username TEXT REFERENCES users(username) ON DELETE CASCADE,
+                created_at INTEGER, expires_at INTEGER
+            )
+        """)
+        db.execute("""
+            CREATE TABLE uploaded_files (
+                id INTEGER PRIMARY KEY, name TEXT, storage_key TEXT, size INTEGER,
+                uploaded_by TEXT REFERENCES users(username), uploaded_at INTEGER,
+                deleted_by TEXT REFERENCES users(username), deleted_at INTEGER
+            )
+        """)
     token = "legacy-session"
     with connection() as db:
         # Seed a session from before the users table had a deleted_at column.

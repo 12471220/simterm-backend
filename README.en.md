@@ -51,6 +51,10 @@ Admins can run `grant alice downloader` and `revoke alice downloader` in SimTerm
 
 ### Database migration
 
+The server and account CLI share `app/database.py`. New databases load the version 1 baseline from `app/sql/schema.sql` and defaults from `seed.sql`. Unversioned databases are upgraded to the baseline and seeded only if the roles table is missing. Restarts preserve role deletions and custom descriptions.
+
+Add consecutive scripts under `app/sql/migrations/` starting with `002.sql` and increment `_SCHEMA_VERSION`. Both new and existing databases apply pending upgrades according to `PRAGMA user_version`. End each statement with a semicolon on its own or the statement’s last line. Python controls the transaction and version. Failed upgrades or foreign key checks roll back all changes. Newer databases are rejected.
+
 On startup or local account creation, the backend migrates existing `users.role` values into `roles` and `granted` before removing the old column. Existing `user` and custom roles are preserved. Accounts from schemas without a role column keep an empty role list.
 
 Initialization copies existing SQLite row IDs into the permanent `users.id` column. New accounts receive increasing IDs. Usernames stay unique and link existing sessions, grants and files to accounts. `users.deleted_at` remains null for active accounts and records deletion time in Unix seconds.
@@ -113,6 +117,7 @@ Startup automatically adds the `is_lock` column to older `uploaded_files` tables
 | GET | `/api/users` | Admin session cookie | 200, array of `{id, roles}` objects for active accounts |
 | GET | `/api/users?details=true` | Admin session cookie | 200, active accounts as `{id, username, roles}` with numeric IDs |
 | DELETE | `/api/users?username=alice` or `/api/users?id=17` | Admin session cookie and exactly one query parameter, `username` or `id` | 204, no body |
+| GET | `/api/roles` | Admin session cookie | 200, array of `{id, name, description}` sorted by ID |
 | POST | `/api/roles/grant` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after the grant |
 | POST | `/api/roles/revoke` | Admin session cookie and `{"username":"alice","role":"uploader"}` | 200, target account identity after revocation |
 | GET | `/api/files` | None | 200, array of file metadata objects |

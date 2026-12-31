@@ -51,6 +51,10 @@ uv run python -m app.create_user dana --role uploader --role downloader
 
 ### 数据库迁移
 
+服务和建号命令共用 `app/database.py` 的初始化入口。空库执行 `app/sql/schema.sql`（版本 1 基线）和 `seed.sql`。未设置版本的旧库先升级到基线，仅在缺少角色表时填充默认角色。重启不会恢复已删除的角色，也不会覆盖自定义描述。
+
+后续变更按顺序添加 `app/sql/migrations/002.sql`、`003.sql` 等脚本，并同步提高 `_SCHEMA_VERSION`。新库和旧库都按 `PRAGMA user_version` 补齐升级。每条 SQL 以分号结尾并独占一行或多行。由 Python 统一管理事务和版本号，脚本中不要自行提交。外键检查或升级失败时整体回滚，版本高于程序支持范围时拒绝启动。
+
 启动服务或运行建号命令时，后端自动把旧的 `users.role` 迁移到 `roles` 和 `granted` 表，再移除旧列。已有的 `user` 和自定义角色会保留。原来没有角色列的账号保持无角色。
 
 初始化时将旧账号的 SQLite 行号迁移为固定的 `users.id`，新账号自动分配递增的 ID。用户名保持唯一，已有会话、角色和文件仍按用户名关联。`users.deleted_at` 对有效账号为空，删除时写入 Unix 秒级时间戳。
@@ -113,6 +117,7 @@ uv run python -m app.create_user dana --role uploader --role downloader
 | GET | `/api/users` | 管理员会话 Cookie | 200，所有未删除账号的 `{id, roles}` 数组 |
 | GET | `/api/users?details=true` | 管理员会话 Cookie | 200，未删除账号的 `{id, username, roles}` 数组，`id` 为数字 |
 | DELETE | `/api/users?username=alice` 或 `/api/users?id=17` | 管理员会话 Cookie，查询参数 `username` 和 `id` 必须且只能指定一项 | 204，无响应体 |
+| GET | `/api/roles` | 管理员会话 Cookie | 200，按 ID 排序的 `{id, name, description}` 数组 |
 | POST | `/api/roles/grant` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，授权后目标账号的身份对象 |
 | POST | `/api/roles/revoke` | 管理员会话 Cookie 和 `{"username":"alice","role":"uploader"}` | 200，撤销后目标账号的身份对象 |
 | GET | `/api/files` | 无 | 200，文件元数据数组 |

@@ -217,6 +217,7 @@ def test_metadata_and_storage_survive_reinitialization(client):
     # Recreate the previous schema with both live and deleted records.
     with connection() as db:
         db.execute("ALTER TABLE uploaded_files DROP COLUMN is_lock")
+        db.execute("PRAGMA user_version = 0")
     files.initialize()
     files.initialize()
     assert client.get("/api/files").json() == [keep]

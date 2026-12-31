@@ -8,7 +8,7 @@ from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 from pydantic import BaseModel
 
-from .database import connection
+from .database import connection, initialize as initialize
 
 # Keep hash generation stable across upgrades to pwdlib and argon2-cffi.
 _passwords = PasswordHash([
@@ -38,79 +38,6 @@ class UserInfo(BaseModel):
     id: int
     username: str
     roles: list[str]
-
-
-def initialize() -> None:
-    with connection() as db:
-        # Rebuilding the parent table must not cascade into grants, files or sessions.
-        # This setting is local to the initialization connection and precedes BEGIN.
-        existing = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-        if existing and "id" not in existing:
-            db.execute("PRAGMA foreign_keys = OFF")
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS roles (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE CHECK (trim(name) <> ''),
-                description TEXT NOT NULL DEFAULT ''
-            )
-        """)
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS granted (
-                username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE,
-                role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
-                granted_at INTEGER NOT NULL,
-                granted_by TEXT REFERENCES users(username) ON DELETE SET NULL,
-                PRIMARY KEY (username, role_id)
-            )
-        """)
-        db.executemany(
-            "INSERT INTO roles (name, description) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
-            [
-                ("admin", "Manage roles and files"),
-                ("uploader", "Upload files"),
-                ("downloader", "Download unlocked files"),
-            ],
-        )
-
-        # Migrate single-role accounts before replacing the legacy table.
-        columns = {row[1] for row in db.execute("PRAGMA table_info(users)")}
-        if "role" in columns:
-            db.execute("""
-                INSERT INTO roles (name)
-                SELECT DISTINCT role FROM users WHERE trim(role) <> ''
-                ON CONFLICT(name) DO NOTHING
-            """)
-            db.execute("""
-                INSERT INTO granted (username, role_id, granted_at)
-                SELECT users.username, roles.id, ? FROM users JOIN roles ON roles.name = users.role
-                WHERE users.role IS NOT NULL
-                ON CONFLICT(username, role_id) DO NOTHING
-            """, (int(time()),))
-        if "id" not in columns:
-            db.execute("""
-                CREATE TABLE users_with_ids (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT NOT NULL UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    deleted_at INTEGER
-                )
-            """)
-            if columns:
-                # Preserve existing row numbers, including accounts already retired.
-                deleted_at = "deleted_at" if "deleted_at" in columns else "NULL"
-                db.execute(
-                    "INSERT INTO users_with_ids (id, username, password_hash, deleted_at) "
-                    f"SELECT rowid, username, password_hash, {deleted_at} FROM users"
-                )
-                db.execute("DROP TABLE users")
-            db.execute("ALTER TABLE users_with_ids RENAME TO users")
-            if db.execute("PRAGMA foreign_key_check").fetchone():
-                raise sqlite3.IntegrityError("Invalid references after migrating user IDs")
-        if "last_login_at" not in columns:
-            db.execute("ALTER TABLE users ADD COLUMN last_login_at INTEGER")
-        if "last_login_ip" not in columns:
-            db.execute("ALTER TABLE users ADD COLUMN last_login_ip TEXT")
 
 
 def roles_for(db: sqlite3.Connection, username: str) -> list[str]:

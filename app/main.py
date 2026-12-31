@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictBool
 from starlette.concurrency import run_in_threadpool
 
-from . import files, sessions, users
+from . import database, files, sessions, users
 
 COOKIE_NAME = "session_id"
 COOKIE_PATH = "/api"
@@ -84,9 +84,8 @@ async def lifespan(app: FastAPI):
     if app.state.max_upload_files < 1 or app.state.max_upload_bytes < 1:
         raise ValueError("SIMTERM_UPLOAD_MAX_FILES and SIMTERM_UPLOAD_MAX_MIB must be positive")
 
-    users.initialize()
-    sessions.initialize()
-    files.initialize()
+    database.initialize()
+    sessions.prune_expired()
     yield
 
 

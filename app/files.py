@@ -11,7 +11,7 @@ from fastapi import HTTPException, UploadFile
 from pydantic import BaseModel
 
 from . import PROJECT_ROOT
-from .database import connection
+from .database import connection, initialize as initialize
 
 
 class FileInfo(BaseModel):
@@ -26,30 +26,6 @@ class FileInfo(BaseModel):
 def upload_directory() -> Path:
     directory = Path(os.getenv("SIMTERM_UPLOAD_DIR") or "uploads").expanduser()
     return PROJECT_ROOT / directory
-
-
-def initialize() -> None:
-    with connection() as db:
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("""
-            CREATE TABLE IF NOT EXISTS uploaded_files (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                storage_key TEXT NOT NULL UNIQUE,
-                size INTEGER NOT NULL,
-                uploaded_by TEXT NOT NULL REFERENCES users(username),
-                uploaded_at INTEGER NOT NULL,
-                is_lock INTEGER NOT NULL DEFAULT 0 CHECK (is_lock IN (0, 1)),
-                deleted_by TEXT REFERENCES users(username),
-                deleted_at INTEGER
-            )
-        """)
-        columns = {row[1] for row in db.execute("PRAGMA table_info(uploaded_files)")}
-        if "is_lock" not in columns:
-            db.execute(
-                "ALTER TABLE uploaded_files ADD COLUMN is_lock "
-                "INTEGER NOT NULL DEFAULT 0 CHECK (is_lock IN (0, 1))"
-            )
 
 
 def list_files() -> list[FileInfo]:
